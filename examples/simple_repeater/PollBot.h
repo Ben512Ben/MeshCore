@@ -37,6 +37,8 @@
 #define POLL_DELAY_MAX_MS 30000UL
 #define POLL_TO_DIRECT_MS 12000UL // wait for an answer: sent along a known route
 #define POLL_TO_FLOOD_MS  25000UL // ... or flooded
+#define POLL_TRIES        4       // tries to start a poll: the first along the known route (if there is one), the rest flooded.
+                                  // (A later page that does not come is still asked for just once more.)
 #define POLL_OUT_UNKNOWN  0xFF    // no route known
 
 #define POLL_PEER_FLAG    0x1000  // in matching_peer_indexes[]: the peer is a polled repeater (the low byte is its slot)
@@ -54,7 +56,7 @@ struct PollRep {           // one selected repeater
   uint8_t used;            // slot in use
   uint8_t ok;              // at least one poll has worked: the data below is real
   uint8_t state;           // PS_*
-  uint8_t attempt;         // 0 = first try, 1 = second try (flood)
+  uint8_t attempt;         // 0 = first try, 1 .. POLL_TRIES - 1 = the flooded tries after it
   uint8_t page;            // requests already answered in this poll
   uint8_t pretry;          // a page was asked for again (flooded): the rest of this poll is flooded too
   uint8_t session;         // a login worked: the next poll tries the request first
@@ -93,13 +95,50 @@ struct PollSeen {          // an advert heard from a repeater
 
 static inline char pollLc(char c) { return (c >= 'A' && c <= 'Z') ? (char)(c + 32) : c; }
 
-static inline bool pollNameEq(const char* a, const char* b) {
-  while (*a && *b) {
-    if (pollLc(*a) != pollLc(*b)) return false;
-    a++;
-    b++;
+// Names come from adverts and from channel messages exactly as the repeater's owner typed them, so they can carry padding.
+// Whitespace at either END of a name never counts: a space, a tab, a carriage return or line feed, any other control
+// character, and a UTF-8 no-break space (C2 A0). Whitespace INSIDE a name is part of the name and is compared exactly.
+static inline int pollSpaceAt(const char* s, int len, int at) {   // bytes of a whitespace character that starts at s[at], else 0
+  unsigned char c = (unsigned char)s[at];
+  if (c <= 0x20 || c == 0x7F) return 1;
+  if (c == 0xC2 && at + 1 < len && (unsigned char)s[at + 1] == 0xA0) return 2;
+  return 0;
+}
+
+// the part of s (len bytes, not necessarily NUL terminated) between its leading and trailing whitespace
+static inline void pollNameSpan(const char* s, int len, int* off, int* n) {
+  int a = 0, b = len;
+  for (int k; a < b && (k = pollSpaceAt(s, len, a)) > 0;) a += k;
+  while (b > a) {
+    if ((unsigned char)s[b - 1] <= 0x20 || (unsigned char)s[b - 1] == 0x7F) { b--; continue; }
+    if (b - 2 >= a && (unsigned char)s[b - 2] == 0xC2 && (unsigned char)s[b - 1] == 0xA0) { b -= 2; continue; }
+    break;
   }
-  return *a == *b;
+  *off = a;
+  *n = b - a;
+}
+
+// Two names are the same when they are equal ignoring case and any whitespace at their ends. A name with nothing but
+// whitespace in it matches nothing.
+static inline bool pollNameEqN(const char* a, int alen, const char* b, int blen) {
+  int ao, an, bo, bn;
+  pollNameSpan(a, alen, &ao, &an);
+  pollNameSpan(b, blen, &bo, &bn);
+  if (an == 0 || an != bn) return false;
+  for (int i = 0; i < an; i++) {
+    if (pollLc(a[ao + i]) != pollLc(b[bo + i])) return false;
+  }
+  return true;
+}
+
+static inline bool pollNameEq(const char* a, const char* b) { return pollNameEqN(a, (int)strlen(a), b, (int)strlen(b)); }
+
+// strip the whitespace at both ends of a name in place (used when a name is stored, so it is also shown without padding)
+static inline void pollTrimName(char* s) {
+  int len = (int)strlen(s), off, n;
+  pollNameSpan(s, len, &off, &n);
+  if (off > 0) memmove(s, s + off, n);
+  s[n] = 0;
 }
 
 static inline int pollHexVal(char c) {
@@ -188,6 +227,7 @@ static inline int pollSeenPut(PollSeen* t, int n, const uint8_t* pub, const char
   }
   strncpy(t[i].name, name, POLL_NAME_MAX);
   t[i].name[POLL_NAME_MAX] = 0;
+  pollTrimName(t[i].name);
   t[i].hops = hops;
   t[i].out_len = out_len;
   if (out_len != POLL_OUT_UNKNOWN && out_len != 0) {

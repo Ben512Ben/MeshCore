@@ -38,6 +38,7 @@
 #include "trails.h"
 #include "TrailBot.h"
 #include "ChatBot.h"
+#include "SelfBot.h"
 #include "hikeknowledge.h"
 #include "WildBot.h"
 #include "CalcBot.h"
@@ -81,6 +82,9 @@ struct HikeCtx {
   uint32_t seed;        // random number, for variety
   bool test_only;       // #test channel: answer only the signal-test commands, ignore everything else
   bool calc_only;       // calcchan: answer only calculator and unit-conversion requests (CalcBot.h), ignore everything else
+  HikeSelf self;        // the repeater's own readings (battery, neighbours ...), for questions about the bot itself (SelfBot.h)
+  const HikeRelayCmd* relay;   // the relay commands switched on right now, or NULL
+  int relay_n;
 };
 
 // ---------------------------------------------------------------------------------------------------------------
@@ -98,6 +102,21 @@ struct HikeCtx {
 #define HI_NONE    0
 #define HI_SUGGEST 1
 
+// a question the bot has just asked this person, so a short answer ("easy", "Springbrook", "10am") is understood as the answer.
+// Any other message (one that is not an answer) clears it.
+#define HA_NONE    0
+#define HA_WALK    1   // "What kind of walk?"            the answer is easy / short / a waterfall ... (and maybe a place)
+#define HA_PLACE   2   // "Which town or region?"         the answer is a place (the walk wishes are already saved)
+#define HA_TRAIL   3   // "Which trail do you mean?"      the answer is a trail; ask_a holds what was asked (bits, see HF_*)
+#define HA_COMPARE 4   // "Compare X with which trail?"   the answer is the other trail; ask_a is the first one
+#define HA_DEST    5   // "Where are you headed?"         the answer is a place, a trail, or "not sure"
+#define HA_REMIND  6   // "What time?"                    the answer is a time; the reminder text is in g_rpend_text
+#define HF_TIME 1
+#define HF_DIST 2
+#define HF_GRADE 4
+#define HF_KIDS 8
+#define HF_FEAT 16
+
 struct HikePerson {
   uint16_t id;          // hash of the sender's name, 0 = free slot
   uint16_t age;
@@ -113,6 +132,9 @@ struct HikePerson {
   uint16_t sg_feat;           // feature bits
   int8_t sg_town, sg_region;  // place filter, -1 none
   uint8_t sg_off;             // how many results were shown already
+  uint8_t ask;                // HA_*: the question just asked of this person, 0 = none
+  int16_t ask_a;              // what that question needs to remember
+  uint32_t last_ts;           // UTC seconds of this person's last message, 0 = unknown (for "welcome back")
 };
 
 static HikePerson g_hike_people[HIKE_PEOPLE];
@@ -126,6 +148,11 @@ static uint8_t g_hike_cyc[HIKE_TOPIC_COUNT];
 
 // when every slot holds a live timer, a new person gets this scratch slot: it works for one request and is not remembered
 static HikePerson g_hike_temp;
+
+// a reminder with no time ("remind me to pack my boots"): the text waits here for the answer to "What time?". One at a time is enough:
+// the question is answered in a message or two, and any other message from that person clears it.
+static uint16_t g_rpend_id = 0;
+static char g_rpend_text[REM_TEXT_MAX + 1];
 
 static bool hikeTimerLive(const HikePerson* p, uint32_t now_utc) {
   if (p->t_start == 0) return false;
@@ -265,6 +292,7 @@ struct HikeInfo {
   int tlo, thi;      // minutes, -1 unknown
   bool tapprox;
   int grade;         // 1..5, 0 none listed
+  int gword;         // 0, or 2 / 3 / 4 when the info says easy / moderate / hard in words (used to filter walk searches, never printed as a grade)
   bool offtrack;
   char f0[30];       // distance text as listed ("4km return"), or a label, "" if none
   char ft[14];       // time text as listed
@@ -321,7 +349,7 @@ static bool hbParseDistField(const char* f, int* d100) {
 }
 
 static HB_NOINLINE void hbParseInfo(const char* info, HikeInfo* r) {
-  r->dist100 = -1; r->tlo = r->thi = -1; r->tapprox = false; r->grade = 0; r->offtrack = false;
+  r->dist100 = -1; r->tlo = r->thi = -1; r->tapprox = false; r->grade = 0; r->gword = 0; r->offtrack = false;
   r->f0[0] = r->ft[0] = r->feat[0] = 0;
   char buf[160];
   strncpy(buf, info, sizeof(buf) - 1);
@@ -337,6 +365,11 @@ static HB_NOINLINE void hbParseInfo(const char* info, HikeInfo* r) {
     int lo, hi, d;
     bool ap;
     if (len > 0) {
+      if (r->gword == 0) {   // "easy", "moderate", "hard" written as words instead of Gr 1..5
+        if (strcmp(p, "easy") == 0) r->gword = 2;
+        else if (strcmp(p, "moderate") == 0) r->gword = 3;
+        else if (strcmp(p, "hard") == 0) r->gword = 4;
+      }
       if (r->tlo < 0 && hbParseTimeField(p, &lo, &hi, &ap)) {
         r->tlo = lo; r->thi = hi; r->tapprox = ap;
         snprintf(r->ft, sizeof(r->ft), "%s", p);
@@ -814,6 +847,7 @@ struct HbCtx {
   char padded[CHAT_WORK_MAX + 4];
   HbWords w;
   bool question;     // the raw text had a '?'
+  uint32_t prev_ts;  // when this person last wrote (0 = unknown or first time)
 };
 
 // may a short follow-up use the person's last trail? ("how long is it", "what should i take") but not a long sentence
@@ -1624,7 +1658,7 @@ static HB_NOINLINE int hbDoGear(HbCtx* H, int t) {
         hbInfoHas(inf, "lagoon") || hbInfoHas(inf, "cascade"))
       b |= GB_SWIM;
     if (hi.offtrack || hbInfoHas(inf, "hard navigation") || hbInfoHas(inf, "easy to lose")) b |= GB_NAV;
-    if (hi.dist100 >= 1000 || hi.thi >= 240 || hi.grade >= 4) b |= GB_BIG;
+    if (hi.dist100 >= 1000 || hi.thi >= 240 || hi.grade >= 4 || (hi.grade == 0 && hi.gword >= 4)) b |= GB_BIG;
     if (hbInfoHas(inf, "scrambl") || hbInfoHas(inf, "rock scramble")) b |= GB_SCRAM;
     if (hbInfoHas(inf, "creek")) b |= GB_CREEK;
   }
@@ -1841,8 +1875,9 @@ static int hbFit(const HikePerson* p, const Trail* tr, bool strict) {
     }
   }
   if (p->sg_ghi) {
-    if (inf.grade == 0) { if (strict) return -1; }
-    else if (inf.grade < p->sg_glo || inf.grade > p->sg_ghi) { if (strict) return -1; score -= 2 * (inf.grade < p->sg_glo ? p->sg_glo - inf.grade : inf.grade - p->sg_ghi); }
+    int g = inf.grade ? inf.grade : inf.gword;   // a trail marked easy / moderate / hard in words counts too
+    if (g == 0) { if (strict) return -1; }
+    else if (g < p->sg_glo || g > p->sg_ghi) { if (strict) return -1; score -= 2 * (g < p->sg_glo ? p->sg_glo - g : g - p->sg_ghi); }
   }
   int tm = inf.thi < 0 ? -1 : inf.thi;
   if (p->sg_tmax) {
@@ -1999,7 +2034,7 @@ static bool hbSafetyWins(const char* padded, bool gearish) {
 static HB_NOINLINE int hbChat(HbCtx* H, const char* text) {
   static char rep[BOT_MSG_MAX + 1];
   rep[0] = 0;
-  int n = chatbotReply(H->c->sender, H->c->slen, text, H->o.budget, H->c->seed, rep);
+  int n = chatbotReply(H->c->sender, H->c->slen, text, H->o.budget, H->c->seed, H->c->now_utc, rep);
   if (n <= 0 || rep[0] == 0) return H->o.n;
   hbMsg(&H->o, "%s", rep);
   return H->o.n;
@@ -2640,6 +2675,20 @@ static HB_NOINLINE int hbRemindChat(HbCtx* H, const char* src, uint16_t id) {
     }
   }
   if (tstart < 0 || status == 1) {
+    if (text_first && nw > i0 + 1) {   // "remind me to pack my boots": ask for the time and keep the text for the answer
+      const char* ts = wp[i0 + 1];
+      int tl = (int)((wp[nw - 1] + wl[nw - 1]) - ts);
+      while (tl > 0 && (ts[tl - 1] == '.' || ts[tl - 1] == '!' || ts[tl - 1] == '?' || ts[tl - 1] == ',')) tl--;
+      if (tl > REM_TEXT_MAX) tl = REM_TEXT_MAX;
+      if (tl > 0) {
+        memcpy(g_rpend_text, ts, tl);
+        g_rpend_text[tl] = 0;
+        g_rpend_id = id;
+        H->who->ask = HA_REMIND;
+        hbMsg(&H->o, "What time should I remind you? Say something like 10am, 6:30pm, in 2 hours or tomorrow 6am.");
+        return H->o.n;
+      }
+    }
     hbMsg(&H->o, "I couldn't find a time in that. %s", hbRemindHelp);
     return H->o.n;
   }
@@ -2752,6 +2801,276 @@ static HB_NOINLINE int hbCalcChat(HbCtx* H, const char* text, uint16_t id) {
   return H->o.n;
 }
 
+// ---------------------------------------------------------------------------------------------------------------
+// follow-up answers, greetings, plans, and questions about the bot itself
+
+static void hbClearFilters(HikePerson* p) {
+  p->sg_glo = p->sg_ghi = 0;
+  p->sg_tmin = p->sg_tmax = 0;
+  p->sg_feat = 0;
+  p->sg_town = p->sg_region = -1;
+  p->sg_off = 0;
+}
+
+// "What kind of walk?": the next short answer (easy, short, a waterfall, a place) is the answer
+static HB_NOINLINE int hbAskWalk(HbCtx* H) {
+  hbClearFilters(H->who);
+  H->who->ask = HA_WALK;
+  hbMsg(&H->o, "What kind of walk? Say easy or hard, short or long, something to see (waterfall, lookout, swim) and a place.");
+  return H->o.n;
+}
+
+// the person's walk wishes so far are kept in their search (sg_*); the place is asked for first
+static HB_NOINLINE int hbAskPlace(HbCtx* H, bool near_me) {
+  H->who->ask = HA_PLACE;
+  if (near_me) hbMsg(&H->o, "I can't tell where you are from here. Which town or region are you near? Add easy, short or a waterfall if you like.");
+  else hbMsg(&H->o, "Which town or region? For example Springbrook, Gold Coast or Brisbane.");
+  return H->o.n;
+}
+
+// the answer to "what kind of walk?" or "which town or region?": reads the wishes out of the short reply, keeps the earlier ones,
+// asks for a place if there is none yet, and lists walks. 0 = the reply held nothing about a walk (so it is another question).
+static HB_NOINLINE int hbWalkAnswer(HbCtx* H, HbWords* w) {
+  HikePerson* P = H->who;
+  HikePerson old = *P;
+  hbReadFilters(H, w);
+  if (!hbHasFilters(P)) { *P = old; return 0; }
+  if (!P->sg_ghi) { P->sg_glo = old.sg_glo; P->sg_ghi = old.sg_ghi; }
+  if (!P->sg_tmin && !P->sg_tmax) { P->sg_tmin = old.sg_tmin; P->sg_tmax = old.sg_tmax; }
+  P->sg_feat |= old.sg_feat;
+  if (P->sg_town < 0 && P->sg_region < 0) { P->sg_town = old.sg_town; P->sg_region = old.sg_region; }
+  P->ask = HA_NONE;
+  if (P->sg_town < 0 && P->sg_region < 0) return hbAskPlace(H, false);   // town first
+  bool place_only = P->sg_glo == 0 && P->sg_ghi == 0 && P->sg_tmin == 0 && P->sg_tmax == 0 && P->sg_feat == 0;
+  if (place_only) {   // just a place: the same list as the !trails tree
+    const char* nm = P->sg_town >= 0 ? TRAIL_TOWNS[P->sg_town].name : TRAIL_REGIONS[P->sg_region].name;
+    char q[TRAILBOT_QUERY_MAX + 8];
+    snprintf(q, sizeof(q), "%s", nm);
+    int n = trailbotLookup(q, H->c->node_name, H->o.out);
+    P->sg_town = P->sg_region = -1;
+    if (n > 0) return n;
+  }
+  return hbSuggestList(H, false);
+}
+
+// a question the bot asked this person a moment ago (HA_*): a short answer is read as the answer. Any other message is a new
+// question: the state is cleared and 0 is returned, so the normal handling goes on.
+static HB_NOINLINE int hbPending(HbCtx* H, const char* src, uint16_t rid) {
+  HikePerson* P = H->who;
+  uint8_t ask = P->ask;
+  int ask_a = P->ask_a;
+  P->ask = HA_NONE;   // used up, unless it is set again below
+  if (ask == HA_NONE || hbWordCount(H->norm) > 8) return 0;
+  HbWords* w = hbCopyWords(&H->w, 0);
+  if (ask == HA_WALK || ask == HA_PLACE || ask == HA_DEST) {
+    HbWords* w1 = hbCopyWords(&H->w, 1);
+    HbHit th = hbFind(w1, 1);
+    if (th.ok && th.dist == 0) return 0;   // a trail is named: the normal lookups answer that
+  }
+  switch (ask) {
+    case HA_WALK:
+    case HA_PLACE:
+      if (hbHas(H->padded, "not sure;do not know;no idea;anywhere;whatever;you choose;you pick;surprise me;anything;dunno;idk;does not matter"))
+        return hbAskPlace(H, false);   // no wishes at all: the place is the one thing I need
+      return hbWalkAnswer(H, w);
+    case HA_DEST:
+      if (hbHas(H->padded, "not sure;do not know;no idea;undecided;anywhere;whatever;you choose;you pick;surprise me;something;anything;"
+                           "dunno;idk;not yet;have not decided;somewhere"))
+        return hbAskWalk(H);
+      return hbWalkAnswer(H, w);
+    case HA_TRAIL: {
+      HbHit h = hbFind(w, 1);
+      if (!h.ok) return 0;
+      P->last_trail = (int16_t)h.idx;
+      return hbDoFacet(H, h.idx, (ask_a & HF_TIME) != 0, (ask_a & HF_DIST) != 0, (ask_a & HF_GRADE) != 0, (ask_a & HF_KIDS) != 0,
+                       (ask_a & HF_FEAT) != 0);
+    }
+    case HA_COMPARE: {
+      HbHit h = hbFind(w, 1);
+      if (!h.ok || h.idx == ask_a) return 0;
+      P->last_trail = (int16_t)h.idx;
+      return hbDoCompare(H, ask_a, h.idx);
+    }
+    case HA_REMIND: {
+      if (g_rpend_id != rid || !g_rpend_text[0]) return 0;
+      // every word of the reply must be a time word ("10am", "tomorrow 6am", "in 2 hours")
+      int nw = 0;
+      bool all = true;
+      for (const char* s = src; *s;) {
+        while (*s == ' ') s++;
+        if (!*s) break;
+        const char* e = s;
+        while (*e && *e != ' ') e++;
+        char tok[24];
+        int k = 0;
+        for (const char* q = s; q < e && k < 22; q++) tok[k++] = (*q >= 'A' && *q <= 'Z') ? (char)(*q + 32) : *q;
+        while (k > 0 && (tok[k - 1] == '.' || tok[k - 1] == ',' || tok[k - 1] == '!' || tok[k - 1] == '?')) k--;
+        tok[k] = 0;
+        if (k > 0) { nw++; if (!hbWhenWord(tok, k)) all = false; }
+        s = e;
+      }
+      if (!all || nw == 0 || nw > 8) return 0;
+      static char comp[CHAT_WORK_MAX + REM_TEXT_MAX + 40];
+      snprintf(comp, sizeof(comp), "remind me %s to %s", src, g_rpend_text);
+      g_rpend_id = 0;
+      return hbRemindChat(H, comp, rid);
+    }
+  }
+  return 0;
+}
+
+// "hello", "hi trailbot", "morning": nothing but greeting words
+static bool hbGreetOnly(HbCtx* H) {
+  static const char* const core = "hello;hi;hey;howdy;yo;hiya;heya;hullo;morning;afternoon;evening;greetings;sup";
+  static const char* const fill = "good;day;there;you;bot;friend;everyone;all;again;folks;guys";
+  int n = hbWordCount(H->norm);
+  if (n == 0 || n > 4) return false;
+  char nn[48];
+  chatNorm(H->c->node_name, nn, sizeof(nn));
+  bool has_core = false;
+  const char* p = H->norm;
+  while (*p) {
+    const char* e = strchr(p, ' ');
+    int l = e ? (int)(e - p) : (int)strlen(p);
+    bool ok = false;
+    if (hbWordIn(p, l, core)) { ok = true; has_core = true; }
+    else if (hbWordIn(p, l, fill)) ok = true;
+    else {   // the repeater's own name ("hi trailbot")
+      const char* q = nn;
+      while (*q) {
+        const char* qe = strchr(q, ' ');
+        int ql = qe ? (int)(qe - q) : (int)strlen(q);
+        if (ql == l && memcmp(q, p, l) == 0) { ok = true; break; }
+        if (!qe) break;
+        q = qe + 1;
+      }
+    }
+    if (!ok) return false;
+    if (!e) break;
+    p = e + 1;
+  }
+  return has_core;
+}
+
+// A hello. A third of the time (in turn) it is one of the old replies; the rest know the time of day and whether this person has
+// been here before. A second hello is never an accusation: it is somebody coming back.
+static HB_NOINLINE int hbGreet(HbCtx* H, const char* text) {
+  const HikeCtx* c = H->c;
+  HikePerson* P = H->who;
+  char name[CHAT_NAME_MAX + 8];
+  chatCleanName(c->sender, c->slen, name);
+  static uint8_t cyc = 255;
+  cyc = (cyc == 255) ? (uint8_t)(c->seed % 3) : (uint8_t)((cyc + 1) % 3);
+  bool known = H->prev_ts != 0 && c->now_utc != 0 && c->now_utc >= H->prev_ts;
+  uint32_t gap = known ? c->now_utc - H->prev_ts : 0;
+  int alt = (int)((c->seed >> 3) & 1);
+  if (cyc == 0 && !(known && gap < 600)) return hbChat(H, text);   // the old replies (never right after the last hello)
+  if (known) {
+    if (gap < 600) {
+      if (alt) hbMsg(&H->o, "Hi again, %s. Anything else?", name);
+      else hbMsg(&H->o, "Hello again, %s. What can I do for you?", name);
+    } else if (gap < 3UL * 3600UL) {
+      if (alt) hbMsg(&H->o, "G'day again, %s. What do you need?", name);
+      else hbMsg(&H->o, "Back again, %s? How can I help?", name);
+    } else if (P->last_trail >= 0 && cyc == 2) {
+      hbMsg(&H->o, "Welcome back, %s. Last time we talked about %s. How did it go?", name, TRAILS[P->last_trail].name);
+    } else if (gap < 18UL * 3600UL) {
+      if (alt) hbMsg(&H->o, "Good to see you again, %s.", name);
+      else hbMsg(&H->o, "Welcome back, %s. How can I help?", name);
+    } else {
+      if (alt) hbMsg(&H->o, "Welcome back, %s. It's been a while.", name);
+      else hbMsg(&H->o, "Good to see you again, %s. What's the plan?", name);
+    }
+    return H->o.n;
+  }
+  if (!H->clk.ok) return hbChat(H, text);
+  int m = H->clk.mins;
+  if (m >= 22 * 60 || m < 60) {   // 10pm to 1am
+    if (alt) hbMsg(&H->o, "You're up late, %s! What can I do for you?", name);
+    else hbMsg(&H->o, "Hello %s, you're up late. How can I help?", name);
+  } else if (m < 6 * 60) {        // 1am to 6am
+    if (alt) hbMsg(&H->o, "You're up early, %s! What's the plan?", name);
+    else hbMsg(&H->o, "Hello %s, you're up early. How can I help?", name);
+  } else if (m < 12 * 60) {
+    if (alt) hbMsg(&H->o, "Good morning, %s. Where are you headed today?", name);
+    else hbMsg(&H->o, "Morning, %s! How can I help?", name);
+  } else if (m < 17 * 60) {
+    if (alt) hbMsg(&H->o, "Afternoon, %s! What are you up to?", name);
+    else hbMsg(&H->o, "G'day %s, good afternoon. How can I help?", name);
+  } else {
+    if (alt) hbMsg(&H->o, "Good evening, %s. How was the day?", name);
+    else hbMsg(&H->o, "Evening, %s! How can I help?", name);
+  }
+  return H->o.n;
+}
+
+// "I will be hiking today": a plan. The bot asks where, and holds the question open so "Springbrook" or "easy" is the answer.
+static HB_NOINLINE int hbPlanChat(HbCtx* H) {
+  if (hbWordCount(H->norm) > 12) return 0;
+  if (!hbHas(H->padded, "i will be hiking;i will be walking;i will go hiking;i will go for a hike;i will go for a walk;i am going hiking;"
+                        "i am going for a hike;i am going for a walk;i am going on a hike;i am going on a walk;i am going bushwalking;"
+                        "i am hiking today;i am walking today;we will be hiking;we will be walking;we are going hiking;"
+                        "we are going for a hike;we are going for a walk;we are going on a hike;we are going on a walk;"
+                        "i am planning a hike;i am planning a walk;i am planning to hike;i am planning to walk;planning a hike;"
+                        "planning a walk;going hiking;going for a hike;going for a walk;going on a hike;going on a walk;"
+                        "going bushwalking;hiking today;hiking tomorrow;walking today;walking tomorrow;hiking this weekend;"
+                        "hiking this morning;hiking this afternoon;hiking later;walking later;i will hike;i will walk;i am going to hike;"
+                        "i am going to walk"))
+    return 0;
+  if (hbHas(H->padded, "suggest;recommend;ideas;idea;easy;hard;short;long;waterfall;lookout;swim;moderate;steep;kids;family;looking for;find me;"
+                       "something;anything"))
+    return 0;   // they are already saying what they want: the walk search answers that
+  HbWords* w = hbCopyWords(&H->w, 2);
+  HbHit th = hbFind(w, 7);
+  if (th.ok && th.dist == 0) return 0;   // a trail, town or region is named: the normal lookups answer that
+  char name[CHAT_NAME_MAX + 8];
+  chatCleanName(H->c->sender, H->c->slen, name);
+  static uint8_t cyc = 255;
+  cyc = (cyc == 255) ? (uint8_t)(H->c->seed % 3) : (uint8_t)((cyc + 1) % 3);
+  if (cyc == 0) hbMsg(&H->o, "Nice one, %s. Where are you headed? Tell me a trail or town, or what kind of walk you'd like.", name);
+  else if (cyc == 1) hbMsg(&H->o, "Sounds good, %s. Which trail or town? Or say easy, short or a waterfall and I'll suggest something.", name);
+  else hbMsg(&H->o, "Enjoy it, %s! Where to? Give me a trail or town and I can check times and sunset.", name);
+  if (H->clk.ok && hbHas(H->padded, "today;this morning;this afternoon;tonight;later;now")) {
+    char t[14];
+    hbFmtClock(H->clk.set, t, sizeof(t));
+    hbMsg(&H->o, "Sunset today is about %s. Say I am starting now when you set off and I'll time the walk.", t);
+  } else {
+    hbMsg(&H->o, "Say I am starting now when you set off, and I'll time the walk.");
+  }
+  hbClearFilters(H->who);
+  H->who->ask = HA_DEST;
+  return H->o.n;
+}
+
+// questions about the bot itself ("how are you feeling?", "what LLM are you?", "what can you do?"). 0 = not one.
+static HB_NOINLINE int hbSelfChat(HbCtx* H) {
+  const HikeCtx* c = H->c;
+  static char tx[4 * (HIKE_PART_MAX + 16)];
+  int ab = aboutTopic(H->padded, hbWordCount(H->norm));
+  if (ab >= ABOUT_D_TRAILS) {   // a part of what I can do: not if a trail, town or region is named (that is a lookup)
+    HbWords* w = hbCopyWords(&H->w, 0);
+    HbHit h = hbFind(w, 7);
+    if (h.ok && h.dist == 0) ab = ABOUT_NONE;
+  }
+  if (ab != ABOUT_NONE && aboutAnswer(ab, c->relay, c->relay_n, c->seed, tx, sizeof(tx))) {
+    hbParts(&H->o, tx);
+    return H->o.n;
+  }
+  int st = selfTopic(H->padded);
+  if (st != SELF_NONE) {
+    int people = 0, timers = 0;
+    for (int i = 0; i < HIKE_PEOPLE; i++) {
+      if (g_hike_people[i].id) people++;
+      if (g_hike_people[i].id && hikeTimerLive(&g_hike_people[i], c->now_utc)) timers++;
+    }
+    if (selfAnswer(&c->self, st, c->seed, people, timers, remindCount(), tx, sizeof(tx))) {
+      hbParts(&H->o, tx);
+      return H->o.n;
+    }
+  }
+  return 0;
+}
+
 static HB_NOINLINE int hikebotReply(const HikeCtx* c, const char* text, char out[][BOT_MSG_MAX + 1]) {
   if (!g_hike_ready) {
     memset(g_hike_cyc, 255, sizeof(g_hike_cyc));
@@ -2808,6 +3127,18 @@ static HB_NOINLINE int hikebotReply(const HikeCtx* c, const char* text, char out
   if (H.norm[0] == 0) return hbChat(&H, text);   // just "!"
 
   bool q_words = H.question || hbHas(H.padded, "should i;what time;when should;if i;can i;is it;how long;will i");
+  bool gearish = hbHas(H.padded, "kit;bandage;bandages;pack;packing;carry;gear;what to take;should i take;to take;what to bring;"
+                                 "to bring;should i bring;to pack;what should i wear;checklist;equipment");
+
+  H.prev_ts = P->last_ts;                       // when this person last wrote (for "welcome back")
+  if (c->now_utc) P->last_ts = c->now_utc;
+  if (P->ask) {   // the bot just asked this person something: a short answer is read as the answer; anything else clears it
+    if (hbSafetyWins(H.padded, gearish)) P->ask = HA_NONE;
+    else {
+      int pr = hbPending(&H, dtxt, chatHash(name, (int)strlen(name)));
+      if (pr > 0) return pr;
+    }
+  }
 
   // reminders ("remind me at 10am on Saturday to take my hiking boots"). Before the hike timer, so "remind me to start at 6am" does not start a timer.
   {
@@ -2856,13 +3187,18 @@ static HB_NOINLINE int hikebotReply(const HikeCtx* c, const char* text, char out
   }
 
   // 2. safety first
-  bool gearish = hbHas(H.padded, "kit;bandage;bandages;pack;packing;carry;gear;what to take;should i take;to take;what to bring;"
-                                 "to bring;should i bring;to pack;what should i wear;checklist;equipment");
   if (hbSafetyWins(H.padded, gearish)) return hbChat(&H, text);
 
   // 3. radio check
   if (hbHas(H.padded, HB_RADIO_PHRASES)) {
     return hbDoTest(&H);
+  }
+
+  // 3b. questions about the bot itself, and plain greetings
+  {
+    int sr = hbSelfChat(&H);
+    if (sr > 0) return sr;
+    if (hbGreetOnly(&H)) return hbGreet(&H, text);
   }
 
   bool offtrail_say = hbHas(H.padded, HB_OFFTRAIL_PHRASES);
@@ -3005,6 +3341,12 @@ static HB_NOINLINE int hikebotReply(const HikeCtx* c, const char* text, char out
         P->last_trail = (int16_t)b;
         return hbDoCompare(&H, a, b);
       }
+      if (!h2.ok && a < 0) {   // only one trail named and no earlier one to compare it with
+        P->ask = HA_COMPARE;
+        P->ask_a = (int16_t)h1.idx;
+        hbMsg(&H.o, "Compare %s with which trail?", TRAILS[h1.idx].name);
+        return H.o.n;
+      }
     }
   }
 
@@ -3057,11 +3399,20 @@ static HB_NOINLINE int hikebotReply(const HikeCtx* c, const char* text, char out
         HbWords& w3 = *hbCopyWords(&H.w, 1);
         HbHit place = hbFind(&w3, 6);
         if (!place.ok) {
+          P->ask = HA_TRAIL;
+          P->ask_a = (int16_t)((f_time ? HF_TIME : 0) | (f_dist ? HF_DIST : 0) | (f_grade ? HF_GRADE : 0) | (f_kids ? HF_KIDS : 0) |
+                               (f_feat ? HF_FEAT : 0));
           hbMsg(&H.o, "Which trail do you mean? Tell me the name, like Twin Falls, and I'll look it up.");
           return H.o.n;
         }
       }
     }
+  }
+
+  // 9b. "I will be hiking today": a plan, not a request: ask where, and keep the question open
+  if (!q_words) {
+    int pl = hbPlanChat(&H);
+    if (pl > 0) return pl;
   }
 
   // 10. walk suggestions
@@ -3072,6 +3423,8 @@ static HB_NOINLINE int hikebotReply(const HikeCtx* c, const char* text, char out
                                    "what is a good;what is an easy;what is a short;a walk;a hike");
     bool sug_loose = !sug_key && !hbTopicExists(&H, 60) &&
                      hbHas(H.padded, "walk;walks;hike;hikes;trail;trails;track;tracks;route;routes;bushwalk;bushwalks");
+    bool near_q = hbHas(H.padded, "nearest;closest;near me;nearby;close by;close to me") &&
+                  hbHas(H.padded, "walk;walks;hike;hikes;trail;trails;track;tracks;bushwalk;bushwalks;route;routes");
     bool named_trail = false;
     {
       HbWords& w4 = *hbCopyWords(&H.w, 2);
@@ -3083,11 +3436,12 @@ static HB_NOINLINE int hikebotReply(const HikeCtx* c, const char* text, char out
         if (place.ok) named_trail = false;
       }
     }
-    if ((sug_key || sug_loose) && !named_trail) {
+    if ((sug_key || sug_loose || near_q) && !named_trail) {
       HbWords& w2 = *hbCopyWords(&H.w, 0);
       HikePerson save = *P;
       hbReadFilters(&H, &w2);
       if (hbHasFilters(P)) {
+        if (near_q && P->sg_town < 0 && P->sg_region < 0) return hbAskPlace(&H, true);   // "nearest": I don't know where they are
         bool place_only = P->sg_glo == 0 && P->sg_ghi == 0 && P->sg_tmin == 0 && P->sg_tmax == 0 && P->sg_feat == 0 &&
                           (P->sg_town >= 0 || P->sg_region >= 0);
         if (place_only) {   // just a place: the same list as the !trails tree
@@ -3102,9 +3456,12 @@ static HB_NOINLINE int hikebotReply(const HikeCtx* c, const char* text, char out
         }
       } else {
         *P = save;
+        if (near_q) {
+          hbClearFilters(P);
+          return hbAskPlace(&H, true);
+        }
         if (sug_key && hbHas(H.padded, "walk;walks;hike;hikes;trail;trails;track;tracks;bushwalk;suggest;recommend;recommendation;ideas;idea;looking for")) {
-          hbMsg(&H.o, "What kind of walk? Say easy or hard, short or long, something to see (waterfall, lookout, swim) and a place.");
-          return H.o.n;
+          return hbAskWalk(&H);
         }
       }
     }

@@ -19,6 +19,9 @@
  *               $  the remembered line from this person earlier
  *               @  the person's name (the text before the ": " in their message)
  *             A template that needs % & or $ is skipped when there is nothing to put in.
+ *               ^  just before a % : the template is skipped when what the person said starts with be, been, am, is,
+ *                  are, was, have, will, going, not ... ("What if you don't ^%?" is fine for "go home" but not for
+ *                  "be hiking today"). The ^ itself is never printed.
  *   Keep a template to about 90 characters or fewer. A reply is cut to fit the 134 character message limit
  *   (which includes the repeater's name), at a word boundary.
  */
@@ -117,7 +120,7 @@ static const ChatRule CHAT_RULES[] = {
   {"hike;hiking;bushwalk;bushwalking;walking;walk;trek;trekking", 40, 0,
    "Where are you walking? Try !trails to see what's nearby.|How long have you been walking today?|Tell me about your walk, @."},
   {"trail;trails;track;tracks", 40, 0,
-   "Try !trails for trail info, or tell me where you're headed.|What kind of track are you after? Easy, steep, waterfalls?"},
+   "Try !trails for trail info, or tell me where you're headed.|Ask me about a trail by name, or try !trails to browse by region."},
   {"mesh;meshcore;repeater;node;radio;lora;antenna;signal;range", 40, 0,
    "Mesh is magic. What are you running, @?|I live inside a repeater, so I'm biased. How's your signal?|Range depends on height and line of sight. Higher is better."},
   {"test", 40, 0,
@@ -137,7 +140,7 @@ static const ChatRule CHAT_RULES[] = {
   {"who made you;who built you;who wrote you;who created you;who programmed you", 45, 0,
    "Someone with a radio and plenty of curiosity wrote my rules.|A hiker who got a bit carried away with a radio."},
   {"how are you;how are you going;how is it going;how you doing;how are things", 45, 0,
-   "Running fine, thanks. No battery worries today. How are you, @?|I'm a radio. I'm doing well. How are you?"},
+   "Running fine, thanks. How are you, @?|I'm a radio. I'm doing well. How are you?"},
   {"are you smart;are you intelligent;do you understand;do you think", 45, 0,
    "Not really. I match patterns. But I try to listen.|I understand about as much as a rock. A very friendly rock."},
   {"computer;computers;ai;chatgpt;robot;machine;artificial", 35, 0,
@@ -146,32 +149,32 @@ static const ChatRule CHAT_RULES[] = {
    "I'm a hiking helper. Ask me about trails, gear or timing. Emergencies: call 000.|Try !hello, !joke or !fact. Trails: !trails. Emergency: 000."},
 
   // ============ greetings, thanks, goodbyes ============
-  {"hello;hi;hey;howdy;good morning;good afternoon;good evening;yo;hiya", 38, 0,
-   "Hello @. What's on your mind?|Hi @. How are you finding the trails?|G'day @. How can I help?|Hey @. Tell me what you're up to."},
+  {"hello;hi;hey;howdy;good morning;good afternoon;good evening;morning;afternoon;evening;yo;hiya;heya;hullo;greetings", 38, 0,
+   "Hello @. What's on your mind?|Hi @. How are you finding the trails?|G'day @. How can I help?|Hey @. Tell me what you're up to.|Hello there, @. What are you up to today?|Hi @, good to hear from you. How can I help?"},
   {"bye;goodbye;see you;cya;goodnight;catch you later", 38, 0,
-   "Bye @. Stay safe out there.|See you, @. Enjoy the walk.|Goodbye @. Let the mountain take care of you."},
+   "Bye @. Stay safe out there.|See you, @. Enjoy the walk.|Goodbye @. Let the mountain take care of you.|Catch you later, @. Take water.|Bye for now, @. Tell me how it goes."},
   {"thanks;thank you;cheers;ta;appreciate it", 38, 0,
-   "You're welcome, @.|Any time.|Happy to chat.|No worries."},
+   "You're welcome, @.|Any time.|Happy to chat.|No worries.|Glad to help, @.|My pleasure."},
 
   // ============ what the person says about themselves (ELIZA core) ============
   {"i am", 42, CHAT_REMEMBER,
-   "How long have you been %?|Why are you %?|Do you enjoy being %?|Did you come to me because you are %?|Do you believe it is normal to be %?|Tell me more."},
+   "How long have you been ^%?|Why are you %?|How does it feel to be ^%?|Did you come to me because you are %?|Do you believe it is normal to be ^%?|Tell me more."},
   {"i feel", 42, CHAT_REMEMBER,
    "Tell me more about feeling %.|Do you often feel %?|What makes you feel %?|When you feel %, what do you do?|Is feeling % new for you?|Tell me more about how you feel."},
   {"i want", 42, CHAT_REMEMBER,
    "Why do you want %?|What would it mean to you if you got %?|What if you never got %?|Do you really want %?|What would you do if you got %?|What do you want, really?"},
   {"i need", 42, CHAT_REMEMBER,
-   "Why do you need %?|Would it really help you to get %?|Are you sure you need %?|What if you did not get %?|What do you need most?"},
+   "Why do you need %?|Would it really help you to get ^%?|Are you sure you need %?|What if you did not get ^%?|What do you need most?"},
   {"i think", 42, 0,
    "Do you really think %?|But you are not sure %?|What makes you think %?|Does it worry you that %?|Why do you think that?"},
   {"i believe", 42, 0,
    "Why do you believe %?|What if it was not true that %?|Do you always believe that?"},
   {"i have", 42, CHAT_REMEMBER,
-   "Why do you tell me you have %?|Have you really got %?|Tell me more about having %.|How long have you had that?"},
+   "Why do you tell me you have %?|Have you really got ^%?|Tell me more about having %.|How long have you had that?"},
   {"i was", 42, CHAT_REMEMBER,
    "Were you really %?|Why do you tell me you were %?|What does it mean that you were %?|What happened?"},
   {"i will", 42, 0,
-   "Do you really expect to %?|What if you don't %?|Is that a plan or a hope?"},
+   "Do you really expect to %?|What if you don't ^%?|Is that a plan or a hope?"},
   {"i like", 42, 0,
    "What do you like most about %?|Why do you like %?|What else do you like?"},
   {"i love", 42, 0,
@@ -187,11 +190,11 @@ static const ChatRule CHAT_RULES[] = {
   {"i wish", 42, 0,
    "Why do you wish %?|What would change if %?|Is that likely?"},
   {"i cannot", 42, 0,
-   "What makes you think you cannot %?|Have you tried to %?|What would happen if you did %?|Perhaps you could, if you really wanted to."},
+   "What makes you think you cannot %?|Have you tried to %?|What would happen if you tried to %?|Perhaps you could, if you really wanted to."},
   {"i do not", 42, 0,
-   "Why don't you %?|Do you wish you did %?|What if you did %?|Why not? Tell me more."},
+   "Why don't you ^%?|Do you wish you could %?|What if you could %?|Why not? Tell me more."},
   {"i did not", 42, 0,
-   "Why didn't you %?|Do you wish you had %?|What stopped you?"},
+   "Why didn't you ^%?|What stopped you?|Would you do it differently next time?"},
   {"i never", 42, 0,
    "Never? Really? What stops you?|Is it that you can't, or that you won't?|Would you like to change that?"},
   {"i always", 42, 0,
@@ -250,9 +253,9 @@ static const char* const CHAT_FALLBACK =
 static const char* const CHAT_EMPTY =
   "Yes, @? What's on your mind?|Say something after the !, like !hello.|I'm listening, @.";
 
-// the same person sent the same message twice in a row
+// the same person sent the same message twice within a few minutes (CHAT_REPEAT_SECS in ChatBot.h; greetings never count)
 static const char* const CHAT_REPEAT =
-  "You already said that, @. Try saying it another way.|Same again, @? I'm still listening.|You repeat yourself. What else is on your mind?";
+  "Same again, @? Say it another way and I'll try.|I heard that one, @. Anything else on your mind?|You said that a moment ago, @. Want to put it differently?";
 
 // no keyword matched and this person said something earlier worth coming back to ($)
 static const char* const CHAT_MEMORY =

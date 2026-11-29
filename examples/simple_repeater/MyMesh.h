@@ -37,6 +37,7 @@
 #include <helpers/RoutingPolicy.h>
 #include "RateLimiter.h"
 #include "PollBot.h"      // poll bot: neighbour lists of selected repeaters, read with a guest login (pure functions and data)
+struct HikeSelf;          // SelfBot.h: the repeater's own readings, for questions put to the trail bot about itself
 
 #ifdef WITH_BRIDGE
 extern AbstractBridge* bridge;
@@ -270,11 +271,11 @@ class MyMesh : public mesh::Mesh, public CommonCLICallbacks {
   RelayEntry relay_ent[BOT_RELAY_REPLIES];
   uint32_t last_post_ts;        // timestamp of the last message this node posted on the command channel
 
-  // poll bot (PollBot.h): logs in to repeaters you select (<poll add name|key>) as a guest and keeps their neighbour lists.
+  // poll bot (PollBot.h): logs in to repeaters you select (!poll add name|key) as a guest and keeps their neighbour lists.
   // Works only on a trail bot (bot channel key set) with the command channel key set. Allocated on first use. RAM only.
   PollRep* poll_reps;           // selected repeaters (POLL_MAX_REPS), NULL until the first poll command
   PollSeen* poll_seen;          // adverts heard from repeaters, so 'poll add <name>' can find them
-  bool poll_auto;               // '<poll auto on|off>': poll selected repeaters after their adverts (on after boot)
+  bool poll_auto;               // '!poll auto on|off': poll selected repeaters after their adverts (on after boot)
   int8_t poll_cur;              // slot being polled, -1 = none
   bool poll_gap_on;             // waiting out the gap after the last poll
   unsigned long poll_gap_until;
@@ -399,13 +400,15 @@ class MyMesh : public mesh::Mesh, public CommonCLICallbacks {
   void relayCdSet(RelayCd* t, uint16_t id, uint32_t ms);
   bool relayRequest(const char* req, uint16_t who, uint8_t ch);
   void relayCollect(const char* text);
-  void cmdbotHear(const char* text);                   // command channel bot (CmdBot.h)
+  void cmdbotHear(const char* text, uint32_t ts);      // command channel bot (CmdBot.h), and the "!poll" commands (ts = the message time)
+  void botSelfReadings(struct HikeSelf* s);            // trail bot: battery, neighbours, temperature ... for "how are you feeling?"
   void cmdbotAnswer(const char* q, int32_t sod);
   void relayPosted();
   void relayService();
   void relayDeliver();
   void relayCommand(const char* sub, char* reply);
   bool pollEnabled() const { return bot_key_set && chan_key_set; }   // poll bot: only a trail bot polls
+  void pollForgetLedger();   // poll bot: a repeater that is in the command channel ledger is dropped from the poll
   bool pollInitSeen();
   bool pollInitReps();
   void pollAbort();

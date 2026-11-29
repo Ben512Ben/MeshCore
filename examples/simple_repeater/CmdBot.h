@@ -28,7 +28,7 @@
  * Sleep cycle: every repeater runs 57 minutes asleep, 3 minutes awake (CB_CYCLE_*). One wake message is enough to know the
  * phase for the next 24 hours. Any message heard from a repeater that should be asleep proves it is awake: the guess is dropped.
  *
- * Questions (after "!"): lowest / highest battery, below 3.6v / below 30%, hottest / coldest, asleep / wake, tx power
+ * Questions (after "!"): lowest / highest battery, below 3.6v / below 30%, hottest / coldest, asleep / wake, awake, tx power
  * (highest / lowest), neighbours, list, and "forget <name>" (drops one repeater from the ledger). Words can be anywhere in the
  * sentence, and a keyword of 5 or more letters may have one typo ("batery", "lowset", "neigbours").
  */
@@ -99,13 +99,30 @@ static uint32_t g_cb_other_get = 0;            // when the last other <get ...> 
 static char cbLc(char c) { return (c >= 'A' && c <= 'Z') ? (char)(c + 32) : c; }
 static bool cbDigit(char c) { return c >= '0' && c <= '9'; }
 
-static bool cbNameEq(const char* a, const char* b) {
-  while (*a && *b) {
-    if (cbLc(*a) != cbLc(*b)) return false;
-    a++;
-    b++;
+// Same name = equal ignoring case and any whitespace at the ends (names are typed by people and can carry padding);
+// spaces inside a name still count. (Same rule as pollNameEq in PollBot.h, kept here so this file stands alone.)
+static void cbNameSpan(const char* s, int* off, int* n) {
+  int len = (int)strlen(s), a = 0, b = len;
+  while (a < b && ((unsigned char)s[a] <= 0x20 || (unsigned char)s[a] == 0x7F ||
+                   ((unsigned char)s[a] == 0xC2 && a + 1 < b && (unsigned char)s[a + 1] == 0xA0))) a += ((unsigned char)s[a] == 0xC2) ? 2 : 1;
+  while (b > a) {
+    if ((unsigned char)s[b - 1] <= 0x20 || (unsigned char)s[b - 1] == 0x7F) { b--; continue; }
+    if (b - 2 >= a && (unsigned char)s[b - 2] == 0xC2 && (unsigned char)s[b - 1] == 0xA0) { b -= 2; continue; }
+    break;
   }
-  return *a == *b;
+  *off = a;
+  *n = b - a;
+}
+
+static bool cbNameEq(const char* a, const char* b) {
+  int ao, an, bo, bn;
+  cbNameSpan(a, &ao, &an);
+  cbNameSpan(b, &bo, &bn);
+  if (an == 0 || an != bn) return false;
+  for (int i = 0; i < an; i++) {
+    if (cbLc(a[ao + i]) != cbLc(b[bo + i])) return false;
+  }
+  return true;
 }
 
 static bool cbStarts(const char* s, const char* pre) { return strncmp(s, pre, strlen(pre)) == 0; }
@@ -832,7 +849,7 @@ static void cbTempItem(const CbRep* r, uint32_t now, char* o, int n) {
 }
 
 static const char* const CB_HELP =
-    "Ask: lowest/highest battery, below 3.6v or 30%, hottest, coldest, asleep, tx power, neighbours, list, forget <name>";
+    "Ask: lowest/highest battery, below 3.6v or 30%, hottest, coldest, asleep, awake, tx power, neighbours, list, forget <name>";
 
 // The answer to a question (the text after "!"). Fills out[] with at most maxmsg messages (each at most 'budget' characters,
 // WITHOUT the sender prefix) and returns how many. 'sod' = seconds since local midnight (-1 = clock not set).
@@ -927,7 +944,58 @@ static int cbAnswer(const char* q, uint32_t now, int32_t sod, int budget, char o
     return cbOutEnd(&o);
   }
 
-  if (cbHasAny(n, "asleep;sleeping;sleep;sleeps;wake;wakes;waking;awake")) {   // who is asleep, and when they wake
+  if (cbHasAny(n, "awake") && !cbHasAny(n, "asleep;sleeping;sleep;sleeps;wake;wakes;waking")) {   // who is awake right now
+    // Known awake = inside the 3 minute awake window of a known sleep cycle (this repeater is always awake: it is answering).
+    // The rest are only counted: asleep, or not on any sleep cycle that is known (they may be on all the time).
+    uint32_t left[CB_MAX];
+    int total = 0, asleep = 0, unknown = 0;
+    for (int i = 0; i < CB_MAX; i++) {
+      if (!g_cb[i].name[0]) continue;
+      total++;
+      if (g_cb[i].flags & CBF_SELF) {
+        left[cnt] = 0xFFFFFFFFUL;
+        idx[cnt++] = i;
+        continue;
+      }
+      uint32_t wi, since;
+      int st = cbSleepState(&g_cb[i], now, &wi, &since);
+      if (st == 1) {
+        uint32_t ph = (uint32_t)(now - g_cb[i].anchor) % CB_CYCLE_S;
+        left[cnt] = CB_CYCLE_AWAKE_S - ph;
+        idx[cnt++] = i;
+      } else if (st == 2) asleep++;
+      else unknown++;
+    }
+    for (int a = 1; a < cnt; a++) {   // the ones that sleep soonest first
+      int ki = idx[a];
+      uint32_t kl = left[a];
+      int b = a - 1;
+      while (b >= 0 && left[b] > kl) { idx[b + 1] = idx[b]; left[b + 1] = left[b]; b--; }
+      idx[b + 1] = ki;
+      left[b + 1] = kl;
+    }
+    if (cnt == 0) {
+      snprintf(out[0], CB_BUF, "None known awake right now (%d heard: %d asleep, %d not on a known sleep cycle)", total, asleep, unknown);
+      return 1;
+    }
+    char head[80];
+    snprintf(head, sizeof(head), "Awake now (%d of %d; %d asleep, %d unknown): ", cnt, total, asleep, unknown);
+    cbOutInit(&o, out, maxmsg, budget, head, "; ");
+    for (int i = 0; i < cnt; i++) {
+      if (g_cb[idx[i]].flags & CBF_SELF) {
+        snprintf(it, sizeof(it), "%s (here)", g_cb[idx[i]].name);
+      } else {
+        char d[16];
+        cbDur(left[i], d, sizeof(d));
+        if (left[i] < 60) snprintf(it, sizeof(it), "%s sleeps in <1m", g_cb[idx[i]].name);
+        else snprintf(it, sizeof(it), "%s sleeps in ~%s", g_cb[idx[i]].name, d);
+      }
+      cbOutItem(&o, it);
+    }
+    return cbOutEnd(&o);
+  }
+
+  if (cbHasAny(n, "asleep;sleeping;sleep;sleeps;wake;wakes;waking")) {   // who is asleep, and when they wake
     int total = 0;
     for (int i = 0; i < CB_MAX; i++) {
       if (!g_cb[i].name[0]) continue;

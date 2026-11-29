@@ -28,12 +28,16 @@
 #define CHAT_CAP_MAX   44      // longest piece of the person's words that is repeated back
 #define CHAT_NAME_MAX  18      // longest sender name used in a reply (bytes)
 #define CHAT_SENDERS   50      // how many people it remembers
+#define CHAT_REPEAT_SECS 300   // "you already said that" only if the same message comes again within 5 minutes
+#define CHAT_REPEAT_TICKS 3    // with no clock: only if at most two other messages came in between
 #define CHAT_WORK_MAX  (CHAT_TEXT_MAX + 16)
 
 struct ChatSender {
   uint16_t id;                 // hash of the sender's name (0 = free slot)
   uint16_t last_hash;          // hash of their last message
   uint16_t age;                // use counter, to recycle the oldest slot
+  uint16_t last_tick;          // g_chat_tick at their last message (the repeat check when the clock is not set)
+  uint32_t last_ts;            // UTC seconds of their last message, 0 = clock was not set
   char mem[CHAT_CAP_MAX + 12]; // a line they said earlier ("your feet hurt"), or ""
 };
 
@@ -246,12 +250,29 @@ static bool chatNeeds(const char* t, int len, char c) {
   return memchr(t, c, len) != NULL;
 }
 
-// fill in % & $ @ . returns false if a piece is needed but empty.
+// "be hiking today", "have been", "going to" ... : a template marked with ^ before the % only suits a plain verb
+static bool chatPlainVerb(const char* cap) {
+  static const char* const bad[] = {"be", "been", "being", "am", "is", "are", "was", "were", "have", "has", "had", "will", "would",
+                                    "going", "not", "never", "to", "do", "did", "does", "can", "cannot", "could", "should", "may",
+                                    "might", "must", "just", "really", "still", "also", "always"};
+  const char* e = strchr(cap, ' ');
+  int len = e ? (int)(e - cap) : (int)strlen(cap);
+  for (unsigned i = 0; i < sizeof(bad) / sizeof(bad[0]); i++) {
+    if (chatWordIs(cap, len, bad[i])) return false;
+  }
+  return true;
+}
+
+// fill in % & $ @ . returns false if a piece is needed but empty (or a ^% piece does not suit what was said).
 static bool chatExpand(const char* t, int len, const char* name, const char* cap, const char* amp, const char* mem, char* out, int osz) {
   int o = 0;
   for (int i = 0; i < len && o < osz - 1; i++) {
     char c = t[i];
     const char* ins = NULL;
+    if (c == '^') {
+      if (i + 1 < len && t[i + 1] == '%' && cap[0] && !chatPlainVerb(cap)) return false;
+      continue;   // never printed
+    }
     if (c == '%') ins = cap;
     else if (c == '&') ins = amp;
     else if (c == '$') ins = mem;
@@ -334,7 +355,8 @@ static void chatCleanName(const char* s, int slen, char* out) {
 
 // text: the message after the '*'. sender / slen: the name before the ": ". budget: characters left for the reply.
 // seed: any random number. out: BOT_MSG_MAX + 1 bytes. returns the length (0 = send nothing).
-static int chatbotReply(const char* sender, int slen, const char* text, int budget, uint32_t seed, char* out) {
+// now_utc: UTC seconds, 0 = clock not set (used so that "you already said that" only answers a repeat within a few minutes).
+static int chatbotReply(const char* sender, int slen, const char* text, int budget, uint32_t seed, uint32_t now_utc, char* out) {
   if (!g_chat_ready) {
     memset(g_chat_cyc, 255, sizeof(g_chat_cyc));
     g_chat_fb = g_chat_mem_cyc = g_chat_rep_cyc = g_chat_empty_cyc = 255;
@@ -377,7 +399,11 @@ static int chatbotReply(const char* sender, int slen, const char* text, int budg
     }
     int prio = best >= 0 ? CHAT_RULES[best].prio : 0;
 
-    if (prio < 90 && who->last_hash == h) {   // said twice in a row (safety words are always answered)
+    // said twice in a row, and recently (safety words are always answered; a hello, a thanks or a goodbye is never "a repeat")
+    bool recent;
+    if (now_utc != 0 && who->last_ts != 0) recent = now_utc >= who->last_ts && (now_utc - who->last_ts) <= CHAT_REPEAT_SECS;
+    else recent = (uint16_t)(g_chat_tick - who->last_tick) <= CHAT_REPEAT_TICKS;
+    if (prio < 90 && prio != 38 && recent && who->last_hash == h) {
       ok = chatPick(CHAT_REPEAT, &g_chat_rep_cyc, seed, name, none, none, none, buf, sizeof(buf));
     } else if (prio < 20 && who->mem[0] && (seed & 1)) {   // nothing much matched: go back to something they said
       ok = chatPick(CHAT_MEMORY, &g_chat_mem_cyc, seed, name, none, none, who->mem, buf, sizeof(buf));
@@ -399,6 +425,8 @@ static int chatbotReply(const char* sender, int slen, const char* text, int budg
     }
     who->last_hash = h;
   }
+  who->last_tick = g_chat_tick;
+  who->last_ts = now_utc;
   if (!ok) return 0;
 
   // finish: never start with '!' or '*', capital letter first, cut to the budget at a word boundary
