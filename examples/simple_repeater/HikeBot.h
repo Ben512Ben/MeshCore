@@ -2031,12 +2031,25 @@ static bool hbSafetyWins(const char* padded, bool gearish) {
 // ---------------------------------------------------------------------------------------------------------------
 // the front door
 
+// a joke topic from the grade of the trail the person asked about last (Gr 4 or 5: steep, Gr 1 or 2: easy), when they mention a walk
+static int hbJokeHint(HbCtx* H) {
+  int t = H->who->last_trail;
+  if (t < 0 || !hbHas(H->padded, "trail;track;walk;hike;hiking;walking;bushwalk;route")) return -1;
+  const char* g = strstr(TRAILS[t].info, ", Gr ");
+  if (g == NULL) return -1;
+  int gr = g[5] - '0';
+  if (gr >= 4 && gr <= 5) return JT_STEEP;
+  if (gr >= 1 && gr <= 2) return JT_EASY;
+  return -1;
+}
+
 static HB_NOINLINE int hbChat(HbCtx* H, const char* text) {
   static char rep[BOT_MSG_MAX + 1];
   rep[0] = 0;
-  int n = chatbotReply(H->c->sender, H->c->slen, text, H->o.budget, H->c->seed, H->c->now_utc, rep);
+  int n = chatbotReply(H->c->sender, H->c->slen, text, H->o.budget, H->c->seed, H->c->now_utc, rep, hbJokeHint(H));
   if (n <= 0 || rep[0] == 0) return H->o.n;
   hbMsg(&H->o, "%s", rep);
+  if (g_chat_joke[0]) hbMsg(&H->o, "%s", g_chat_joke);   // now and then a joke about what is being talked about
   return H->o.n;
 }
 

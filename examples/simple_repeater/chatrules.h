@@ -29,6 +29,8 @@
 #include <stdint.h>
 
 #define CHAT_REMEMBER 1
+#define CHAT_NOJOKE   2   // no random joke after this rule's reply (toilet, goodbye ...)
+#define CHAT_JOKE     4   // the joke rule itself: "tell me a joke" always gets one, about the topic if the message has one
 
 struct ChatRule {
   const char* keys;
@@ -111,8 +113,27 @@ static const ChatRule CHAT_RULES[] = {
    "Short, easy tracks are best with kids. Try !trails and look for Gr 1 or 2.|How old are the kids, @?"},
   {"car;parking;carpark;drive;driving", 50, 0,
    "Carparks can be busy on weekends. Arrive early for the best spots.|How was the drive up?"},
-  {"toilet;loo;bathroom", 50, 0,
-   "Most trailheads have a toilet. If not, carry out what you carry in."},
+  // ---- toilets: 58 = "are there toilets?", 57 = number one, 56 = number two or just "I need the toilet" ----
+  // (poo, pee, wee, shit, crap and piss only count in a need-phrase, so "koala poo on the track" or "a wee hill" are left alone)
+  {"are there toilets;are there any toilets;is there a toilet;is there toilets;is there a loo;are there loos;is there a dunny;"
+   "are there dunnies;any toilets;any loos;any dunnies;any bathrooms;any restrooms;toilets at;toilet at;toilets on;toilets there;"
+   "toilets near;toilet facilities;toilets available;have toilets;has toilets;have a toilet;has a toilet;where is the toilet;"
+   "where are the toilets;where is the loo;where are the loos;where is the dunny;where can i find a toilet;is there a bathroom;"
+   "are there bathrooms;is there a restroom;do they have toilets;do they have a toilet", 58, CHAT_NOJOKE,
+   "Not all trailheads have toilets. Take toilet paper and a small shovel if necessary."},
+  {"need a pee;need to pee;have to pee;going to pee;want to pee;got to pee;need a quick pee;need a wee;need to wee;have to wee;"
+   "going to wee;want to wee;got to wee;need a quick wee;need a piss;need to piss;have to piss;going to piss;want to piss;"
+   "got to piss;need a quick piss;need to do number one;need to do a number one;do number one;do a number one;need a number one;"
+   "do number 1;do a number 1;busting for a pee;bursting for a pee;busting for a wee;bursting for a wee;busting for a piss;"
+   "bursting for a piss;busting to pee;bursting to pee;busting to wee;bursting to wee;taking a piss;take a piss;taking a pee;"
+   "take a pee;taking a wee;take a wee", 57, CHAT_NOJOKE,
+   "Go a safe distance off track, out of view."},
+  {"toilet;toilets;loo;loos;dunny;dunnies;bathroom;bathrooms;restroom;shitter;need a shit;need to shit;have to shit;going to shit;"
+   "want to shit;got to shit;need a poo;need to poo;have to poo;going to poo;want to poo;got to poo;need a crap;need to crap;"
+   "have to crap;going to crap;want to crap;got to crap;taking a crap;take a crap;need to do number two;need to do a number two;"
+   "do number two;do a number two;need a number two;do number 2;do a number 2;need a number 2;busting for a shit;bursting for a shit;"
+   "busting for a poo;bursting for a poo;busting for a crap;bursting for a crap", 56, CHAT_NOJOKE,
+   "Go a safe distance off track, out of view, away from water. Dig a 15cm hole, bury it when finished."},
   {"coffee;cafe;beer;pub;pie", 50, 0,
    "A coffee or a cold one after a walk is part of the deal.|The best part of a long walk is the pie and coffee after."},
   {"map;gps;navigation;compass", 50, 0,
@@ -125,8 +146,8 @@ static const ChatRule CHAT_RULES[] = {
    "Mesh is magic. What are you running, @?|I live inside a repeater, so I'm biased. How's your signal?|Range depends on height and line of sight. Higher is better."},
   {"test", 40, 0,
    "Try !test for a signal report, @. Or just chat: !hello"},
-  {"joke;funny;laugh;jokes", 45, 0,
-   "Why did the hiker bring a ladder? It was a steep trail.|I'd tell a joke about the trail, but it's all uphill.|What do you call a hiker who never gets lost? A liar."},
+  {"joke;funny;laugh;jokes", 66, CHAT_JOKE,
+   "Why did the hiker bring a ladder? It was a steep trail.|I'd tell a joke about the trail, but it's all uphill.|What do you call a hiker who never gets lost? A liar.|How do trees get on the internet? They log in.|What do you call a snake that works for the Parks service? A civil serpent.|Why did the scarecrow win an award? He was outstanding in his field.|I hiked 10 km today. My phone says 4. We are not speaking.|Hiking tip: the way back is always longer. Scientists call this physics.|Why don't hikers play hide and seek? Good luck hiding when everyone follows the trail.|What did the mountain say to the hiker? Nothing, it just rocks.|Why did the boot go to the party? It wanted to get laced.|What is a hiker's favourite snack? Trail mix, obviously."},
   {"fact;trivia;did you know;facts", 45, 0,
    "Fact: Lamington and Springbrook are part of the Gondwana Rainforests World Heritage Area.|Fact: Captain Cook named the Glass House Mountains in 1770, after glass furnaces.|Fact: Natural Bridge has a glow worm colony. Best after dark. Try !natural bridge.|Fact: Mount Coot-tha is a short walk from the Brisbane CBD. Try !mount coot-tha."},
   {"bored", 45, 0,
@@ -151,7 +172,7 @@ static const ChatRule CHAT_RULES[] = {
   // ============ greetings, thanks, goodbyes ============
   {"hello;hi;hey;howdy;good morning;good afternoon;good evening;morning;afternoon;evening;yo;hiya;heya;hullo;greetings", 38, 0,
    "Hello @. What's on your mind?|Hi @. How are you finding the trails?|G'day @. How can I help?|Hey @. Tell me what you're up to.|Hello there, @. What are you up to today?|Hi @, good to hear from you. How can I help?"},
-  {"bye;goodbye;see you;cya;goodnight;catch you later", 38, 0,
+  {"bye;goodbye;see you;cya;goodnight;catch you later", 38, CHAT_NOJOKE,
    "Bye @. Stay safe out there.|See you, @. Enjoy the walk.|Goodbye @. Let the mountain take care of you.|Catch you later, @. Take water.|Bye for now, @. Tell me how it goes."},
   {"thanks;thank you;cheers;ta;appreciate it", 38, 0,
    "You're welcome, @.|Any time.|Happy to chat.|No worries.|Glad to help, @.|My pleasure."},
@@ -262,3 +283,47 @@ static const char* const CHAT_MEMORY =
   "Earlier you said $. Tell me more.|Does it still matter that $?|Going back: $. Why do you think that is?|Can we go back to when you said $?";
 
 #define CHAT_RULE_COUNT ((int)(sizeof(CHAT_RULES) / sizeof(CHAT_RULES[0])))
+
+// ---------------------------------------------------------------------------------------------------------------
+// Jokes about what is being talked about. Each topic has keywords (matched as whole words, like a rule's keys) and jokes
+// ('|' separated, used in turn). A joke is one message: 100 characters or fewer, no % & $ @ ^ characters.
+// "tell me a joke about hills" gets one of these; ordinary chat gets one now and then (1 in 10, see chatbotReply).
+// A trail the person asked about last (Gr 4 or 5 = JT_STEEP, Gr 1 or 2 = JT_EASY) gives a topic when they mention a walk.
+#define JT_STEEP 0
+#define JT_EASY  1
+
+struct ChatJokeTopic {
+  const char* keys;
+  const char* jokes;
+};
+
+static const ChatJokeTopic CHAT_JOKE_TOPICS[] = {
+  /* 0 steep or hard */
+  {"steep;hill;hills;climb;climbing;uphill;stairs;steps;hard;tough;difficult;summit;peak;mountain",
+   "This hill and I have an understanding: it goes up, and I complain about it.|Uphill sections are the trail's way of asking how much you want the view."},
+  /* 1 easy */
+  {"easy;stroll;gentle;flat;relaxed;beginner;pram;stroller",
+   "An easy track is just a hard one that has not met you yet.|Flat tracks are great. Nobody ever got a good story out of one though."},
+  /* 2 creeks and water */
+  {"creek;creeks;river;waterfall;waterfalls;falls;swim;swimming;rock pool;crossing",
+   "Creek crossings: the only time you can say you got your feet wet and meant it.|Waterfalls are just rivers that decided to take the shortcut."},
+  /* 3 rain and mud */
+  {"rain;raining;drizzle;mud;muddy;wet weather;umbrella;poncho",
+   "Rain on the track is just free mud, delivered straight to your boots.|There is no bad weather, only boots that are not waterproof enough."},
+  /* 4 tired and sore */
+  {"tired;sore;feet;blister;blisters;knees;legs;aching;sleepy",
+   "My legs said they would quit two hills ago. I told them they cannot unionise.|Sore feet are just the trail's way of leaving a review."},
+  /* 5 food */
+  {"food;snack;snacks;lunch;coffee;hungry;sandwich;picnic;breakfast;chocolate",
+   "Snacks eaten on the trail have no calories. Those are the rules.|The best part of any hike is sitting down to eat the lunch you carried."},
+  /* 6 early starts */
+  {"early;sunrise;dawn;alarm;wake up",
+   "Sunrise walks: where you get up at 4am to prove you love nature more than sleep.|Early starts: the only time an alarm clock feels like a good idea."},
+  /* 7 wildlife */
+  {"koala;koalas;kangaroo;kangaroos;wallaby;wallabies;bird;birds;possum;echidna;lyrebird;wildlife;animal;animals;kookaburra;goanna",
+   "Kookaburras are not laughing at your jokes. They are laughing at your pace.|The local wildlife is not shy. It is just judging your hiking pace."},
+  /* 8 mesh and radio */
+  {"mesh;meshcore;radio;lora;repeater;repeaters;signal;antenna;node;battery",
+   "Why did the repeater go to therapy? Too many unresolved neighbours.|My signal is like a good hiking buddy: strong up close, quiet when you need it most."},
+};
+#define CHAT_JOKE_TOPIC_COUNT ((int)(sizeof(CHAT_JOKE_TOPICS) / sizeof(CHAT_JOKE_TOPICS[0])))

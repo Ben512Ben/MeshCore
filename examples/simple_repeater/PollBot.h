@@ -7,7 +7,12 @@
 // The radio side (sending the login / request, receiving the answers, the commands) is in MyMesh.cpp ("poll bot").
 //
 // What is kept for each selected repeater: its public key, name, hops, the route to it, and up to POLL_MAX_NEIGH
-// neighbours (4 byte key prefix, when it was heard, SNR). Everything is in RAM only, nothing is saved to flash.
+// neighbours (4 byte key prefix, when it was heard, SNR). Everything is in RAM, EXCEPT the list of selected public keys,
+// which is saved to flash (see pollKeysPack below) so the selection survives a reboot. Names, routes and neighbours are
+// rebuilt from adverts and polls.
+//
+// Polling is done in a nightly window (POLL_WIN_START_H for POLL_WIN_LEN_S seconds, Brisbane time), half of the selected
+// repeaters one night and the other half the next night, spread over the whole window (see pollPlanNight).
 // ---------------------------------------------------------------------------------------------------------------
 #include <stdint.h>
 #include <stddef.h>
@@ -15,7 +20,7 @@
 #include <stdio.h>
 
 #ifndef POLL_MAX_REPS
-  #define POLL_MAX_REPS   32      // selected repeaters (when full, 'poll add' refuses until one is removed)
+  #define POLL_MAX_REPS   50      // selected repeaters (when full, 'poll add' refuses until one is removed)
 #endif
 #ifndef POLL_MAX_NEIGH
   #define POLL_MAX_NEIGH  50      // neighbours kept per polled repeater (a repeater never holds more than 50)
@@ -32,6 +37,8 @@
 #define POLL_ZERO_MAX_S   (36UL * 3600UL)   //   (the wait is picked at random each time)
 #define POLL_REPOLL_S     (24UL * 3600UL)   // any other repeater: every advert, but at least 24 hours between polls
 #define POLL_GAP_MS       60000UL // at least this long between the end of one poll and the start of the next automatic one
+#define POLL_WIN_START_H  23      // the nightly polling window starts at 23:00 Brisbane time ...
+#define POLL_WIN_LEN_S    (4UL * 3600UL)   // ... and lasts 4 hours (it ends at 03:00)
 #define POLL_STALE_S      (14UL * 86400UL)  // 'poll stale': no good poll for this long
 #define POLL_DELAY_MIN_MS 5000UL  // a poll starts 5..30 s after the advert that triggered it
 #define POLL_DELAY_MAX_MS 30000UL
@@ -60,7 +67,8 @@ struct PollRep {           // one selected repeater
   uint8_t page;            // requests already answered in this poll
   uint8_t pretry;          // a page was asked for again (flooded): the rest of this poll is flooded too
   uint8_t session;         // a login worked: the next poll tries the request first
-  uint8_t pend;            // a poll is waiting for due_ms: 1 = after an advert, 2 = told to by a command
+  uint8_t pend;            // a poll is waiting for due_ms: 2 = told to by a command (adverts no longer start polls)
+  uint8_t manual;          // the poll that is running was asked for by a command (a failure is reported at once)
   uint8_t hops;            // hops of its last advert
   uint8_t out_len;         // route to it: encoded path length (hash size in the top 2 bits, count below), or POLL_OUT_UNKNOWN
   uint8_t nn;              // neighbours stored
@@ -72,7 +80,11 @@ struct PollRep {           // one selected repeater
   uint32_t added;          // clock (seconds) when it was selected
   uint32_t last_adv;       // clock (seconds) of its last advert, 0 = none heard since it was selected
   uint32_t last_try;       // clock (seconds) of the last attempt, 0 = never
-  uint32_t next_ok;        // clock (seconds): an advert before this does not start a poll
+  uint32_t next_ok;        // (no longer used: adverts do not start polls)
+  uint32_t night_plan;     // night id + 1 this repeater is planned for (0 = none)
+  uint32_t night_done;     // night id + 1 of its last poll (good or failed)
+  uint32_t night_fail;     // night id + 1 of its last failed scheduled poll
+  uint16_t plan_s;         // seconds after the start of the window at which tonight's poll is due
   uint32_t last_ok;        // clock (seconds) of the last good poll
   uint32_t req_ts;         // timestamp of the request in flight (the repeater echoes it back)
   unsigned long due_ms;      // millis(): start the poll then
@@ -240,6 +252,96 @@ static inline int pollSeenPut(PollSeen* t, int n, const uint8_t* pub, const char
   }
   t[i].heard = stamp;
   return i;
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// the list of selected keys, saved to flash: 'P', version 1, count (2 bytes, little endian), then count x 32 byte keys.
+// Only 'poll add', 'poll remove' and an automatic drop write it.
+
+#define POLL_KEYS_MAGIC   'P'
+#define POLL_KEYS_VERSION 1
+#define POLL_KEYS_MAXBYTES (4 + POLL_MAX_REPS * 32)
+
+// returns the number of bytes written to buf (cap must be at least POLL_KEYS_MAXBYTES)
+static inline size_t pollKeysPack(const PollRep* t, int n, uint8_t* buf, size_t cap) {
+  if (cap < (size_t)POLL_KEYS_MAXBYTES) return 0;
+  uint16_t count = 0;
+  size_t pos = 4;
+  for (int i = 0; i < n; i++) {
+    if (!t[i].used) continue;
+    memcpy(&buf[pos], t[i].pub, 32);
+    pos += 32;
+    count++;
+  }
+  buf[0] = POLL_KEYS_MAGIC;
+  buf[1] = POLL_KEYS_VERSION;
+  buf[2] = (uint8_t)(count & 0xFF);
+  buf[3] = (uint8_t)(count >> 8);
+  return pos;
+}
+
+// Reads a saved file. Up to max_keys keys are copied to keys (32 bytes each). Returns the number of keys, or -1 when the
+// file is not a valid list.
+static inline int pollKeysUnpack(const uint8_t* buf, size_t len, uint8_t* keys, int max_keys) {
+  if (len < 4 || buf[0] != POLL_KEYS_MAGIC || buf[1] != POLL_KEYS_VERSION) return -1;
+  int count = buf[2] | (buf[3] << 8);
+  if (count > POLL_MAX_REPS || len < 4 + (size_t)count * 32) return -1;
+  if (count > max_keys) count = max_keys;
+  memcpy(keys, &buf[4], (size_t)count * 32);
+  return count;
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// the nightly window. Times are Brisbane time (the caller gives the offset). A night starts at POLL_WIN_START_H and has an
+// id (the number of days since 1 Jan 1970 of the day it starts on); the window is its first POLL_WIN_LEN_S seconds.
+// Returns true inside the window and gives the night id and the seconds since the window started.
+static inline bool pollNightInfo(uint32_t rtc, uint32_t valid_after, int32_t utc_offset_s, uint32_t* nid, uint32_t* elapsed) {
+  if (rtc < valid_after) return false;
+  uint32_t local = rtc + (uint32_t)utc_offset_s;
+  uint32_t t = local - (uint32_t)POLL_WIN_START_H * 3600UL;   // seconds since 23:00 of day 0 (local is far above 23 hours)
+  *nid = t / 86400UL;
+  *elapsed = t % 86400UL;
+  return *elapsed < POLL_WIN_LEN_S;
+}
+
+// A repeater is polled on alternate nights: the group comes from its key, so it never changes.
+static inline int pollGroup(const uint8_t* pub) { return pub[0] & 1; }
+
+// Plan tonight: the repeaters of tonight's group that have not been polled tonight get due times spread evenly over what is
+// left of the window, in a random order (seed is any random number). Returns how many were planned.
+static inline int pollPlanNight(PollRep* t, int n, uint32_t nid, uint32_t elapsed, uint32_t seed) {
+  int idx[POLL_MAX_REPS];
+  int cnt = 0;
+  for (int i = 0; i < n && cnt < POLL_MAX_REPS; i++) {
+    if (!t[i].used || pollGroup(t[i].pub) != (int)(nid & 1) || t[i].night_done == nid + 1) continue;
+    idx[cnt++] = i;
+  }
+  if (seed == 0) seed = 0x9E3779B9UL;
+  for (int i = cnt - 1; i > 0; i--) {   // Fisher-Yates with a small xorshift generator
+    seed ^= seed << 13; seed ^= seed >> 17; seed ^= seed << 5;
+    int j = (int)(seed % (uint32_t)(i + 1));
+    int tmp = idx[i]; idx[i] = idx[j]; idx[j] = tmp;
+  }
+  uint32_t left = elapsed < POLL_WIN_LEN_S ? POLL_WIN_LEN_S - elapsed : 0;
+  uint32_t step = cnt > 0 ? left / (uint32_t)cnt : 0;
+  for (int k = 0; k < cnt; k++) {
+    PollRep* r = &t[idx[k]];
+    uint32_t at = elapsed + step * (uint32_t)k + step / 2;
+    r->plan_s = (uint16_t)(at > 0xFFFF ? 0xFFFF : at);
+    r->night_plan = nid + 1;
+  }
+  return cnt;
+}
+
+// The repeater whose planned time has come (the earliest one first, so a night that was interrupted catches up), or -1.
+static inline int pollNextDue(const PollRep* t, int n, uint32_t nid, uint32_t elapsed) {
+  int best = -1;
+  for (int i = 0; i < n; i++) {
+    if (!t[i].used || t[i].night_plan != nid + 1 || t[i].night_done == nid + 1 || t[i].state != PS_IDLE || t[i].pend) continue;
+    if (t[i].plan_s > elapsed) continue;
+    if (best < 0 || t[i].plan_s < t[best].plan_s) best = i;
+  }
+  return best;
 }
 
 // ---------------------------------------------------------------------------------------------------------------

@@ -10,6 +10,9 @@
  *   4. picks the next reply template of that rule (so it does not repeat), and fills in the blanks
  *   5. remembers one line per person (50 people) to bring up later, and notices repeated messages
  *
+ * Jokes: "tell me a joke" always gets one (about the topic if the message has one). Ordinary chat on a topic that has jokes
+ * (hills, creeks, rain, food ...) gets one now and then, 1 time in 10, in g_chat_joke for the caller to send after the reply.
+ * Never after safety, emergency, toilet, joke or goodbye replies.
  * Safety rules (emergencies, being lost, snakes, low water ...) have the top priorities, so they win over chat.
  * A reply never starts with '!' or '*', so another bot repeater on the channel can not mistake it for a request.
  * About 700 bytes of RAM; the rules live in flash.
@@ -46,6 +49,8 @@ static uint8_t g_chat_cyc[CHAT_RULE_COUNT];   // which reply of each rule is nex
 static uint8_t g_chat_fb, g_chat_mem_cyc, g_chat_rep_cyc, g_chat_empty_cyc;
 static bool g_chat_ready = false;
 static uint16_t g_chat_tick = 0;
+static uint8_t g_chat_jcyc[CHAT_JOKE_TOPIC_COUNT];   // which joke of each topic is next (255 = not used yet)
+static char g_chat_joke[BOT_MSG_MAX + 1];            // a joke to send after the reply ("" = none): set by chatbotReply, read by the caller
 
 // ---------------------------------------------------------------------------------------------------------------
 // cleaning
@@ -356,9 +361,12 @@ static void chatCleanName(const char* s, int slen, char* out) {
 // text: the message after the '*'. sender / slen: the name before the ": ". budget: characters left for the reply.
 // seed: any random number. out: BOT_MSG_MAX + 1 bytes. returns the length (0 = send nothing).
 // now_utc: UTC seconds, 0 = clock not set (used so that "you already said that" only answers a repeat within a few minutes).
-static int chatbotReply(const char* sender, int slen, const char* text, int budget, uint32_t seed, uint32_t now_utc, char* out) {
+static int chatbotReply(const char* sender, int slen, const char* text, int budget, uint32_t seed, uint32_t now_utc, char* out,
+                        int hint_topic = -1) {
+  g_chat_joke[0] = 0;
   if (!g_chat_ready) {
     memset(g_chat_cyc, 255, sizeof(g_chat_cyc));
+    memset(g_chat_jcyc, 255, sizeof(g_chat_jcyc));
     g_chat_fb = g_chat_mem_cyc = g_chat_rep_cyc = g_chat_empty_cyc = 255;
     g_chat_ready = true;
   }
@@ -398,6 +406,12 @@ static int chatbotReply(const char* sender, int slen, const char* text, int budg
       }
     }
     int prio = best >= 0 ? CHAT_RULES[best].prio : 0;
+    int topic = -1;   // a joke topic the message is about
+    for (int t = 0; t < CHAT_JOKE_TOPIC_COUNT && topic < 0; t++) {
+      char tk[44];
+      if (chatMatchKeys(padded, CHAT_JOKE_TOPICS[t].keys, tk, sizeof(tk))) topic = t;
+    }
+    bool plain = false;   // the reply came from a rule or the fallback (not a repeat or a memory)
 
     // said twice in a row, and recently (safety words are always answered; a hello, a thanks or a goodbye is never "a repeat")
     bool recent;
@@ -409,7 +423,11 @@ static int chatbotReply(const char* sender, int slen, const char* text, int budg
       ok = chatPick(CHAT_MEMORY, &g_chat_mem_cyc, seed, name, none, none, who->mem, buf, sizeof(buf));
       if (ok) who->mem[0] = 0;
     }
+    if (!ok && best >= 0 && (CHAT_RULES[best].flags & CHAT_JOKE) && topic >= 0) {   // "tell me a joke about hills"
+      ok = chatPick(CHAT_JOKE_TOPICS[topic].jokes, &g_chat_jcyc[topic], seed, name, none, none, none, buf, sizeof(buf));
+    }
     if (!ok && best >= 0) {
+      plain = true;
       static char cap_raw[CHAT_CAP_MAX + 8], cap[CHAT_CAP_MAX + 24], amp_raw[CHAT_CAP_MAX + 60], amp[CHAT_CAP_MAX + 80];
       chatCapture(best_after, cap_raw, sizeof(cap_raw));
       chatReflect(cap_raw, cap, sizeof(cap));
@@ -421,7 +439,16 @@ static int chatbotReply(const char* sender, int slen, const char* text, int budg
       }
     }
     if (!ok) {
+      plain = true;
       ok = chatPick(CHAT_FALLBACK, &g_chat_fb, seed, name, none, none, none, buf, sizeof(buf));
+    }
+    // now and then (1 in 10) a joke about what is being talked about follows, never after safety, toilet, joke or goodbye replies
+    if (ok && plain) {
+      int jt = topic >= 0 ? topic : hint_topic;   // hint_topic: the grade of the trail they asked about last, if they mention a walk
+      bool allowed = best < 0 || (CHAT_RULES[best].prio < 52 && !(CHAT_RULES[best].flags & (CHAT_JOKE | CHAT_NOJOKE)));
+      if (jt >= 0 && jt < CHAT_JOKE_TOPIC_COUNT && allowed && ((seed >> 9) % 10) == 0) {
+        chatPick(CHAT_JOKE_TOPICS[jt].jokes, &g_chat_jcyc[jt], seed, name, none, none, none, g_chat_joke, sizeof(g_chat_joke));
+      }
     }
     who->last_hash = h;
   }

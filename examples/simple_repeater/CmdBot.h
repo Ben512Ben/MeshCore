@@ -39,11 +39,11 @@
 #include <stdlib.h>
 
 #ifndef CB_MAX
-  #define CB_MAX 20            // repeaters remembered (when full, the one heard longest ago is replaced)
+  #define CB_MAX 30            // repeaters remembered (when full, the one heard longest ago is replaced)
 #endif
 #define CB_NAME_MAX   31
 #define CB_BUF        152      // size of one answer message buffer
-#define CB_MAX_MSGS   3        // most messages one answer can have
+#define CB_MAX_MSGS   4        // most messages one answer can have
 
 #define CB_CYCLE_AWAKE_S  180UL     // sleep cycle: radio on 3 minutes
 #define CB_CYCLE_SLEEP_S  3420UL    // sleep cycle: radio off 57 minutes
@@ -65,6 +65,8 @@
 #define CBF_SELF   0x40   // this repeater's own row (read live)
 #define CBF_TLH    0x80   // the 24 hour temperature high and low (thi, tlo) are known
 
+#define CBF2_SNR   0x01   // (flags2) it has answered an snr request: "2F1E SNR +8.25dB | ..." or "2F1E not heard"
+
 #define CBS_NONE  0
 #define CBS_CYCLE 1       // sleep cycle: 'anchor' is the time a wake starts
 #define CBS_ONCE  2       // one sleep: 'anchor' is the time it wakes
@@ -81,6 +83,7 @@ struct CbRep {
   int8_t thi, tlo;                             // temperature high and low over 24 hours, whole degrees
   uint8_t neigh;
   uint8_t flags;
+  uint8_t flags2;                              // CBF2_*
   uint8_t sk;
 };
 
@@ -180,6 +183,23 @@ static CbRep* cbFind(const char* name) {
     if (g_cb[i].name[0] && cbNameEq(g_cb[i].name, name)) return &g_cb[i];
   }
   return NULL;
+}
+
+// The answer a repeater gives to a relayed "snr 2F1E" request: "2F1E SNR +8.25dB | Last heard 5m ago" or "2F1E not heard"
+// (the id is 2, 4 or 6 hex characters). Only a repeater that can answer snr says this.
+static bool cbSnrShape(const char* body) {
+  int k = 0;
+  while ((body[k] >= '0' && body[k] <= '9') || (body[k] >= 'A' && body[k] <= 'F') || (body[k] >= 'a' && body[k] <= 'f')) k++;
+  if (k != 2 && k != 4 && k != 6) return false;
+  const char* rest = body + k;
+  if (strncmp(rest, " SNR ", 5) == 0) return true;
+  return strcmp(rest, " not heard") == 0;
+}
+
+// true when the repeater is in the ledger and has answered an snr request (the poll bot drops such a repeater)
+static bool cbSnrAnswered(const char* name) {
+  CbRep* r = cbFind(name);
+  return r != NULL && !(r->flags & CBF_SELF) && (r->flags2 & CBF2_SNR) != 0;
 }
 
 static CbRep* cbGet(const char* name, uint32_t now) {
@@ -484,6 +504,9 @@ static void cbParse(const char* name, const char* body, uint32_t now, int32_t so
   } else if (strcmp(body, "sleep cycle stopped") == 0) {
     r = cbGet(name, now);
     r->sk = CBS_NONE;
+  } else if (cbSnrShape(body)) {                                          // it answers snr requests itself
+    r = cbGet(name, now);
+    r->flags2 |= CBF2_SNR;
   } else if (cbStarts(body, "Neighbours ") && cbDigit(body[11])) {        // exact count
     int n = atoi(body + 11);
     if (n >= 0 && n <= 255) {
@@ -945,14 +968,14 @@ static int cbAnswer(const char* q, uint32_t now, int32_t sod, int budget, char o
   }
 
   if (cbHasAny(n, "awake") && !cbHasAny(n, "asleep;sleeping;sleep;sleeps;wake;wakes;waking")) {   // who is awake right now
-    // Known awake = inside the 3 minute awake window of a known sleep cycle (this repeater is always awake: it is answering).
-    // The rest are only counted: asleep, or not on any sleep cycle that is known (they may be on all the time).
+    // Awake is the exact opposite of asleep: every repeater in the ledger that is not known to be asleep. The ones inside the
+    // awake window of a known sleep cycle say when they sleep, the rest (not on a known sleep cycle) are listed by name.
     uint32_t left[CB_MAX];
-    int total = 0, asleep = 0, unknown = 0;
+    int total = 0;
     for (int i = 0; i < CB_MAX; i++) {
       if (!g_cb[i].name[0]) continue;
       total++;
-      if (g_cb[i].flags & CBF_SELF) {
+      if (g_cb[i].flags & CBF_SELF) {   // this repeater is always awake: it is answering
         left[cnt] = 0xFFFFFFFFUL;
         idx[cnt++] = i;
         continue;
@@ -963,10 +986,12 @@ static int cbAnswer(const char* q, uint32_t now, int32_t sod, int budget, char o
         uint32_t ph = (uint32_t)(now - g_cb[i].anchor) % CB_CYCLE_S;
         left[cnt] = CB_CYCLE_AWAKE_S - ph;
         idx[cnt++] = i;
-      } else if (st == 2) asleep++;
-      else unknown++;
+      } else if (st != 2) {   // not on a known cycle
+        left[cnt] = 0xFFFFFFFEUL;
+        idx[cnt++] = i;
+      }
     }
-    for (int a = 1; a < cnt; a++) {   // the ones that sleep soonest first
+    for (int a = 1; a < cnt; a++) {   // the ones that sleep soonest first, then the others in ledger order
       int ki = idx[a];
       uint32_t kl = left[a];
       int b = a - 1;
@@ -975,15 +1000,17 @@ static int cbAnswer(const char* q, uint32_t now, int32_t sod, int budget, char o
       left[b + 1] = kl;
     }
     if (cnt == 0) {
-      snprintf(out[0], CB_BUF, "None known awake right now (%d heard: %d asleep, %d not on a known sleep cycle)", total, asleep, unknown);
+      snprintf(out[0], CB_BUF, "No repeaters awake (%d heard)", total);
       return 1;
     }
-    char head[80];
-    snprintf(head, sizeof(head), "Awake now (%d of %d; %d asleep, %d unknown): ", cnt, total, asleep, unknown);
+    char head[40];
+    snprintf(head, sizeof(head), "Awake (%d of %d): ", cnt, total);
     cbOutInit(&o, out, maxmsg, budget, head, "; ");
     for (int i = 0; i < cnt; i++) {
       if (g_cb[idx[i]].flags & CBF_SELF) {
         snprintf(it, sizeof(it), "%s (here)", g_cb[idx[i]].name);
+      } else if (left[i] >= 0xFFFFFFFEUL) {
+        snprintf(it, sizeof(it), "%s", g_cb[idx[i]].name);
       } else {
         char d[16];
         cbDur(left[i], d, sizeof(d));

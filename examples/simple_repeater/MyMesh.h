@@ -94,6 +94,7 @@ struct NeighbourInfo {
 #define MAX_FILTER_KEYS 4       // extra read-only channel keys ('filterchan')
 #define RON_SNAPS 25            // radio-on snapshots kept: boot + one per hourly log moment (25 = exactly 24 h span)
 
+#define POLL_KEYS_FILE "/poll_keys"   // poll bot: the public keys of the selected repeaters (PollBot.h pollKeysPack)
 #define BOT_KEY_FILE "/bot_key"   // trail bot channel key (item 32), same layout as /chan_key
 #define TEST_KEY_FILE "/test_key" // #test channel keys ('testchan'): TEST_CH_MAX records of 33 bytes, same layout as /chan_key
 #define TEST_CH_MAX  3            // most test channels at once (one on/off switch for all of them)
@@ -103,6 +104,11 @@ struct NeighbourInfo {
 #define BOT_ANS_MAX  3            // trail bot: answers waiting to be sent at once (a request is ignored when the queue is full)
 #define BOT_FIFO_MAX (BOT_ANS_MAX * BOT_Q_MAX)   // trail bot: messages waiting (3 answers of up to 4 messages)
 #define BOT_CD_MAX   8            // trail bot: people whose per-user cooldown is tracked
+#define SLEEPOFF_MAX        4                         // command channel '!sleep cycle off <name>': most repeaters waiting at once
+#define SLEEPOFF_NAME_MAX   31
+#define SLEEPOFF_WAIT_MS    (65UL * 60UL * 1000UL)    // wait this long for the repeater to be awake (one full cycle and a margin)
+#define SLEEPOFF_RETRY_MS   60000UL                   // send once more in the same awake window if it did not answer
+#define SLEEPOFF_QUIET_MS   (5UL * 60UL * 1000UL)     // after sending in a window, wait for the next window
 #define BOT_RELAY_CMD_MAX   10    // trail bot relay: commands on the relay list ('botchan relay add')
 #define BOT_RELAY_REPLIES   10    // relay: most repeater replies kept for one relay
 #define BOT_RELAY_NAME_MAX  31    // relay: repeater name length kept (same as a node name)
@@ -268,6 +274,7 @@ class MyMesh : public mesh::Mesh, public CommonCLICallbacks {
   char relay_target[BOT_RELAY_ARG_MAX + 1];                      // "all" or a repeater name
   unsigned long relay_deadline;
   uint8_t relay_count, relay_over;   // replies kept / replies beyond the ones kept
+  uint8_t relay_nh;                  // 'snr ... all': replies that said "not heard" (counted, never shown)
   RelayEntry relay_ent[BOT_RELAY_REPLIES];
   uint32_t last_post_ts;        // timestamp of the last message this node posted on the command channel
 
@@ -275,7 +282,9 @@ class MyMesh : public mesh::Mesh, public CommonCLICallbacks {
   // Works only on a trail bot (bot channel key set) with the command channel key set. Allocated on first use. RAM only.
   PollRep* poll_reps;           // selected repeaters (POLL_MAX_REPS), NULL until the first poll command
   PollSeen* poll_seen;          // adverts heard from repeaters, so 'poll add <name>' can find them
-  bool poll_auto;               // '!poll auto on|off': poll selected repeaters after their adverts (on after boot)
+  bool poll_auto;               // '!poll auto on|off': the nightly polling window (on after boot)
+  uint32_t poll_plan_night;     // night id + 1 that has been planned (0 = none yet)
+  uint32_t poll_sum_night;      // night id + 1 whose failure summary has been posted
   int8_t poll_cur;              // slot being polled, -1 = none
   bool poll_gap_on;             // waiting out the gap after the last poll
   unsigned long poll_gap_until;
@@ -408,7 +417,25 @@ class MyMesh : public mesh::Mesh, public CommonCLICallbacks {
   void relayDeliver();
   void relayCommand(const char* sub, char* reply);
   bool pollEnabled() const { return bot_key_set && chan_key_set; }   // poll bot: only a trail bot polls
-  void pollForgetLedger();   // poll bot: a repeater that is in the command channel ledger is dropped from the poll
+  // command channel '!sleep cycle off <name>': the bot sends <sleep cycle off name> when that repeater is awake (it hears nothing asleep)
+  struct SleepOff {
+    bool used;
+    uint8_t win_sends;               // sends made in the awake window that is running (0, 1, 2)
+    char name[SLEEPOFF_NAME_MAX + 1];
+    unsigned long deadline_ms;       // give up then
+    unsigned long retry_ms;          // send once more then, if there was no answer
+    unsigned long quiet_until_ms;    // no send triggered by the ledger before this (the window is over)
+  };
+  SleepOff sleepoff[SLEEPOFF_MAX];
+  void sleepOffCommand(const char* name);
+  void sleepOffSend(SleepOff* s);
+  void sleepOffHear(const char* text);
+  void sleepOffService();
+  void pollForgetLedger();   // poll bot: a repeater that is in the command channel ledger and has answered snr is dropped from the poll
+  int pollScheduled();       // poll bot: the repeater to poll now inside the nightly window (-1 = none); posts the failure summary after it
+  bool pollFailSummary(uint32_t plan_id);
+  void pollSaveKeys();       // poll bot: write the selected keys to flash
+  void pollLoadKeys();       // poll bot: read them back at boot
   bool pollInitSeen();
   bool pollInitReps();
   void pollAbort();
@@ -422,7 +449,8 @@ class MyMesh : public mesh::Mesh, public CommonCLICallbacks {
   void pollOnResponse(int slot, const uint8_t* data, size_t len);
   void pollListReply(bool stale);
   void pollChannelCommand(const char* args);
-  void pollRelayMerge();
+  void pollRelayScan(int want, RelayEntry* out, int* elig, int* nh);   // poll bot: the selected repeaters' answers for the relay in progress
+  int pollKeyTarget(const char* target);   // selected repeaters whose key starts with the hex target (0 = not a key or no match)
   void testChanCommand(const char* sub, char* reply);
   void chanEnqueueSoon(const char* text, bool is_relay = false);                   // items 52 and 53: an automatic message that goes out as soon as possible
   void neighbourAlert(const mesh::Identity& id, int8_t snr4);   // item 53

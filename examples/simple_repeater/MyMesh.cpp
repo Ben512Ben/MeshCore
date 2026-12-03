@@ -1079,7 +1079,10 @@ MyMesh::MyMesh(mesh::MainBoard &board, mesh::Radio &radio, mesh::MillisecondCloc
   last_post_ts = 0;
   poll_reps = NULL;   // poll bot: allocated on first use
   poll_seen = NULL;
+  memset(sleepoff, 0, sizeof(sleepoff));
   poll_auto = true;
+  poll_plan_night = 0;
+  poll_sum_night = 0;
   poll_cur = -1;
   poll_gap_on = false;
   poll_gap_until = 0;
@@ -1185,6 +1188,7 @@ void MyMesh::begin(FILESYSTEM *fs) {
   loadBotKey();       // trail bot key saved by 'botchan set' (the bot itself stays off until 'botchan on')
   loadTestKeys();     // test channel keys saved by 'testchan set' (they stay off until 'testchan on')
   loadCalcKey();      // calculator channel key saved by 'calcchan set' (it stays off until 'calcchan on')
+  pollLoadKeys();     // the selected poll repeaters (keys only) saved by 'poll add' / 'poll remove'
 
   // establish default-scope
   {
@@ -2929,6 +2933,20 @@ static bool relayNameEq(const char* a, int alen, const char* b) {   // case-inse
 static bool relayStarts(const char* b, const char* pre) { return strncmp(b, pre, strlen(pre)) == 0; }
 static bool relayDigit(char c) { return c >= '0' && c <= '9'; }
 
+// the relay line is exactly this word (any case), with no argument
+static bool relayLineIs(const char* line, const char* w) {
+  for (; *w; line++, w++) {
+    if (lowerc((unsigned char)*line) != lowerc((unsigned char)*w)) return false;
+  }
+  return *line == 0;
+}
+static bool relayLineNeighbours(const char* line) { return relayLineIs(line, "neighbours") || relayLineIs(line, "neighbors"); }
+// a reply that says "<id> not heard" to a relayed snr request ('snr ... all' does not show these, it only counts them)
+static bool relaySnrNotHeard(const char* line, const char* text) {
+  size_t n = strlen(text);
+  return strncmp(line, "snr ", 4) == 0 && n > 10 && strcmp(text + n - 10, " not heard") == 0;
+}
+
 static bool relayClockShape(const char* b) {   // "HH:MM - D/M/YYYY UTC"
   if (!(relayDigit(b[0]) && relayDigit(b[1]) && b[2] == ':' && relayDigit(b[3]) && relayDigit(b[4]))) return false;
   if (strncmp(b + 5, " - ", 3) != 0) return false;
@@ -3080,6 +3098,9 @@ bool MyMesh::relayRequest(const char* req, uint16_t who, uint8_t ch) {
   if (relayCdBlocked(relay_user_cd, who) || relayCdBlocked(relay_cmd_cd, ck)) return true;
 
   bool is_self = !is_all && relayNameEq(target, (int)strlen(target), _prefs.node_name);
+  // a key typed as the target of 'snr' or 'neighbours' that starts a selected (polled) repeater's key: answered from the stored poll
+  // data at once, nothing is sent (no repeater answers to a key)
+  bool key_polled = !is_all && !is_self && (strncmp(line, "snr ", 4) == 0 || relayLineNeighbours(line)) && pollKeyTarget(target) > 0;
   char lr[192];
   lr[0] = 0;
   if (is_all || is_self) {   // this repeater answers for itself: it cannot hear its own post
@@ -3100,6 +3121,7 @@ bool MyMesh::relayRequest(const char* req, uint16_t who, uint8_t ch) {
 
   relay_count = 0;
   relay_over = 0;
+  relay_nh = 0;
   relay_unsent = false;
   relay_conflict = false;
   relay_all = is_all;
@@ -3107,12 +3129,16 @@ bool MyMesh::relayRequest(const char* req, uint16_t who, uint8_t ch) {
   strcpy(relay_line, line);
   strcpy(relay_target, target);
   if (lr[0] != 0) {
-    RelayEntry& e = relay_ent[relay_count++];
-    relayCopyCut(e.name, BOT_RELAY_NAME_MAX, _prefs.node_name, (int)strlen(_prefs.node_name));
-    relayCopyCut(e.text, BOT_RELAY_TEXT_MAX, lr, (int)strlen(lr));
+    if (is_all && relaySnrNotHeard(line, lr)) {   // this repeater's own "not heard" is only counted for 'all'
+      relay_nh = 1;
+    } else {
+      RelayEntry& e = relay_ent[relay_count++];
+      relayCopyCut(e.name, BOT_RELAY_NAME_MAX, _prefs.node_name, (int)strlen(_prefs.node_name));
+      relayCopyCut(e.text, BOT_RELAY_TEXT_MAX, lr, (int)strlen(lr));
+    }
   }
   relay_active = true;
-  if (is_self) {   // nothing to ask: the answer goes out as soon as the queue has room
+  if (is_self || key_polled) {   // nothing to ask: the answer goes out as soon as the queue has room
     relay_phase = 2;
     relay_deadline = futureMillis(60000);
     return true;
@@ -3180,6 +3206,10 @@ void MyMesh::relayCollect(const char* text) {
   for (int i = 0; i < relay_count; i++) {   // one answer per repeater
     if (relayNameEq(text, nlen, relay_ent[i].name)) return;
   }
+  if (relay_all && relaySnrNotHeard(relay_line, body)) {   // 'all' does not show "not heard": it is only counted
+    if (relay_nh < 255) relay_nh++;
+    return;
+  }
   if (relay_count >= BOT_RELAY_REPLIES) {
     if (relay_over < 255) relay_over++;
     return;
@@ -3217,41 +3247,77 @@ void MyMesh::relayService() {
 
 // Write the results into the bot queue: "<repeater>: <reply>" entries joined with " | ", as many to a message as fit, at most
 // BOT_Q_MAX messages, then "(N replied)" for a relay to 'all'. A named repeater that did not answer gives "<name>: no reply".
+// The real answers and the selected (polled) repeaters' stored answers are shown as ONE list, taken in turn (one real, one
+// polled, ...) up to BOT_RELAY_REPLIES entries, so both kinds are always in it. A polled answer looks exactly like a real one.
+// 'neighbours ... all' shows only the count of each repeater ("Tuna 12, Hill 7"); 'snr ... all' does not show "not heard".
 void MyMesh::relayDeliver() {
-  pollRelayMerge();   // poll bot: add the selected repeaters' answers to the real ones (a 'snr' relay only)
   int prefix = (int)strlen(_prefs.node_name) + 2;
   if (prefix > 39) prefix = 39;
   const int budget = BOT_MSG_MAX - prefix;
   char (*out)[BOT_MSG_MAX + 1] = bot_q + bot_q_n;   // there is always room for BOT_Q_MAX messages while fewer than BOT_ANS_MAX answers wait
   int n = 0, len = 0, shown = 0;
-  const int total = (int)relay_count + (int)relay_over;
+  int pe_elig = 0, pe_nh = 0;   // polled answers that can be shown / polled "not heard" answers that are only counted
+  if (!relay_unsent && !relay_conflict) pollRelayScan(-1, NULL, &pe_elig, &pe_nh);
+  const int avail = (int)relay_count + (int)relay_over + pe_elig;      // answers that could be shown
+  const int total = avail + (int)relay_nh + pe_nh;                      // everybody that replied
+  const bool count_only = relay_all && relayLineNeighbours(relay_line);
+  const char* sep = count_only ? ", " : " | ";
+  const int sepl = (int)strlen(sep);
   if (relay_unsent) {
     snprintf(out[0], BOT_MSG_MAX + 1, "%s %s: not sent", relay_line, relay_target);
     n = 1;
   } else if (relay_conflict) {   // another 'get' was on the channel at the same time: the answers cannot be told apart
     snprintf(out[0], BOT_MSG_MAX + 1, "%s %s: another get was sent at the same time, try again", relay_line, relay_target);
     n = 1;
-  } else if (relay_count == 0) {
-    snprintf(out[0], BOT_MSG_MAX + 1, "%s: no reply", relay_target);
+  } else if (relay_count + pe_elig == 0) {
+    if (relay_nh + pe_nh > 0) {   // everybody who answered said "not heard"
+      char idu[8];
+      int k = 0;
+      for (const char* q = relay_line + 4; *q && k < 6; q++) idu[k++] = (char)((*q >= 'a' && *q <= 'f') ? *q - 32 : *q);
+      idu[k] = 0;
+      snprintf(out[0], BOT_MSG_MAX + 1, "%s: not heard (%d replied)", idu, total);
+    } else {
+      snprintf(out[0], BOT_MSG_MAX + 1, "%s: no reply", relay_target);
+    }
     n = 1;
   } else {
-    for (int e = 0; e < relay_count; e++) {
+    int ri = 0, pi = 0, k = 0;
+    bool full = false;
+    while (!full && shown < BOT_RELAY_REPLIES && (ri < relay_count || pi < pe_elig)) {
+      RelayEntry pe;
+      const RelayEntry* en;
+      bool want_real = ri < relay_count && ((k & 1) == 0 || pi >= pe_elig);
+      if (want_real) {
+        en = &relay_ent[ri++];
+      } else {
+        pollRelayScan(pi++, &pe, &pe_elig, &pe_nh);
+        en = &pe;
+      }
+      k++;
       char item[BOT_RELAY_NAME_MAX + BOT_RELAY_TEXT_MAX + 4];
-      int il = snprintf(item, sizeof(item), "%s: %s", relay_ent[e].name, relay_ent[e].text);
+      int il;
+      if (count_only) {   // "Tuna 12": the number after "Neighbours "
+        il = snprintf(item, sizeof(item), "%s %d", en->name, atoi(en->text + 11));
+      } else {
+        il = snprintf(item, sizeof(item), "%s: %s", en->name, en->text);
+      }
       if (il >= (int)sizeof(item)) il = (int)sizeof(item) - 1;
       if (il > budget) {
         il = budget;
         while (il > 0 && (((unsigned char)item[il]) & 0xC0) == 0x80) il--;
         item[il] = 0;
       }
-      if (n > 0 && len + 3 + il <= budget) {
-        memcpy(&out[n - 1][len], " | ", 3);
-        memcpy(&out[n - 1][len + 3], item, il + 1);
-        len += 3 + il;
+      if (n > 0 && len + sepl + il <= budget) {
+        memcpy(&out[n - 1][len], sep, sepl);
+        memcpy(&out[n - 1][len + sepl], item, il + 1);
+        len += sepl + il;
         shown++;
         continue;
       }
-      if (n == BOT_Q_MAX) break;   // no more messages: the rest is counted, not shown
+      if (n == BOT_Q_MAX) {   // no more messages: the rest is counted, not shown
+        full = true;
+        break;
+      }
       memcpy(out[n], item, il + 1);
       len = il;
       n++;
@@ -3259,7 +3325,7 @@ void MyMesh::relayDeliver() {
     }
     if (relay_all) {
       char sm[40];
-      int not_shown = total - shown;
+      int not_shown = avail - shown;
       int sl = not_shown > 0 ? snprintf(sm, sizeof(sm), "(%d replied, %d not shown)", total, not_shown)
                              : snprintf(sm, sizeof(sm), "(%d replied)", total);
       if (len + 1 + sl <= budget) {
@@ -3402,14 +3468,19 @@ void MyMesh::relayCommand(const char* sub, char* reply) {
 // is not polled: "!poll add" refuses it, and a selected repeater that shows up in the ledger is forgotten (pollForgetLedger),
 // both announced on the command channel. Matching is by name, ignoring case. Nothing is selected automatically.
 //
-// Select with !poll add name|key. A selected repeater is polled on an advert: a zero hop repeater on its first advert after
-// 24..36 hours (random) since its last poll, any other repeater on every advert but at least 24 hours apart. One poll at a
-// time, at least 60 s between automatic polls. Each poll fetches up to 52 neighbours in 4 requests of 13. Four tries (POLL_TRIES): along
-// the route learned from its advert (or flooded if there is none), then flooded three times. A page that does not come is asked for once
-// more (flooded), then the poll ends with what it has. Each poll posts "<name>: Neighbours 12, best ..." on the command
-// channel, or "<name>: poll failed, no reply".
+// Select with !poll add name|key (up to 50; the list of selected KEYS is saved to flash, and nothing else is). Polling is done
+// in a nightly window, 23:00 to 03:00 Brisbane time: half of the selected repeaters one night, the other half the next night
+// (by the first bit of the key), each with its own time spread evenly over the window in a random order. Adverts no longer start
+// polls (they only keep names and routes up to date). One poll at a time, at least 60 s between polls. If the radio sleeps during
+// the window, the polls that were missed are made back to back after it wakes, until 03:00. Each poll fetches up to 52 neighbours
+// in 4 requests of 13. Four tries (POLL_TRIES): along the route learned from its advert (or flooded if there is none), then flooded
+// three times. A page that does not come is asked for once more (flooded), then the poll ends with what it has. Each good poll
+// posts "<name>: Neighbours 12, best ..." on the command channel. A failed scheduled poll is NOT posted at once: one summary
+// "Poll failed 4: A, B, C, D" is posted when the window closes (nothing if none failed). A poll asked for with a command
+// (!poll add, !poll name) can be made at any time and its failure IS posted at once: "<name>: poll failed, no reply".
 // Commands (command channel, typed with a "!" and no brackets): !poll add name|key, !poll name|key, !poll remove name,
-// !poll snr <id> all|name, !poll repeaters all|name, !poll stale, !poll auto on|off. Only a trail bot with polling on answers these.
+// !poll snr <id> all|name, !poll neighbours all|name|key, !poll repeaters all|name, !poll stale, !poll auto on|off (pauses or resumes
+// the nightly window). Only a trail bot with polling on answers these.
 // (The old <poll ...> form is gone.) "!poll snr <id> all" lists only the repeaters that heard the id; "not heard" is only shown
 // when one repeater is named. A selected repeater that has never been heard is shown by the first 6 hex characters of its key
 // (8 if that would clash) until its advert is heard; then its real name replaces it.
@@ -3484,11 +3555,12 @@ void MyMesh::pollAbort() {
   for (int i = 0; i < POLL_MAX_REPS; i++) {
     poll_reps[i].state = PS_IDLE;
     poll_reps[i].pend = 0;
+    poll_reps[i].manual = 0;
   }
   poll_cur = -1;
 }
 
-// an advert was heard: remember the repeater (so 'poll add <name>' can find it) and, if it is selected, poll it when due
+// an advert was heard: remember the repeater (so 'poll add <name>' can find it) and, if it is selected, update its name and route
 void MyMesh::pollAdvertSeen(const mesh::Packet* packet, const mesh::Identity& id, const uint8_t* app_data, size_t app_len) {
   if (!pollEnabled() || sleeping) return;
   if (isShare(packet)) return;
@@ -3515,10 +3587,7 @@ void MyMesh::pollAdvertSeen(const mesh::Packet* packet, const mesh::Identity& id
   r->hops = hops;
   if (rtc >= CLOCK_VALID_AFTER) r->last_adv = rtc;
   if (r->state == PS_IDLE) pollSetRoute(r, out_len, rev);
-  if (!poll_auto || r->state != PS_IDLE || r->pend) return;
-  if (rtc < CLOCK_VALID_AFTER || rtc < r->next_ok) return;   // not due yet (or no clock to tell)
-  r->pend = 1;
-  r->due_ms = futureMillis(getRNG()->nextInt((int)POLL_DELAY_MIN_MS, (int)POLL_DELAY_MAX_MS + 1));
+  // (an advert no longer starts a poll: the nightly window does, see pollScheduled)
 }
 
 // poll this repeater now (a command asked for it): it starts within a second, whatever the timers say.
@@ -3527,6 +3596,7 @@ bool MyMesh::pollQueueNow(int slot) {
   PollRep* r = &poll_reps[slot];
   if (r->state != PS_IDLE || r->pend) return false;
   r->pend = 2;
+  r->manual = 1;
   r->due_ms = futureMillis(1000);
   return true;
 }
@@ -3574,9 +3644,18 @@ void MyMesh::pollSendReq(PollRep* r) {
 void MyMesh::pollFinish(PollRep* r, bool ok) {
   r->state = PS_IDLE;
   r->pend = 0;
+  bool manual = r->manual != 0;   // asked for by a command (a failure is posted at once)
+  r->manual = 0;
   if (poll_cur >= 0 && &poll_reps[poll_cur] == r) poll_cur = -1;
-  poll_gap_on = true;   // the next automatic poll waits POLL_GAP_MS
+  poll_gap_on = true;   // the next scheduled poll waits POLL_GAP_MS
   poll_gap_until = futureMillis(POLL_GAP_MS);
+  {   // tonight's poll is done (good or failed) whether it was scheduled or asked for during the window
+    uint32_t nid, el;
+    if (pollNightInfo(getRTCClock()->getCurrentTime(), CLOCK_VALID_AFTER, BRISBANE_UTC_OFFSET_SECS, &nid, &el)) {
+      r->night_done = nid + 1;
+      if (!ok && !manual) r->night_fail = nid + 1;
+    }
+  }
   char msg[CHAN_MSG_MAX + 1];
   if (ok) {
     bool complete = pollEndPoll(r);   // whole list fetched: neighbours that are gone are dropped
@@ -3591,6 +3670,7 @@ void MyMesh::pollFinish(PollRep* r, bool ok) {
     snprintf(msg, sizeof(msg), "%s: %s", r->name, sum);   // like 'neighbors summary', with the repeater's name in front
   } else {
     r->session = 0;
+    if (!manual) return;   // a scheduled poll that failed is part of the summary posted when the window closes
     snprintf(msg, sizeof(msg), "%s: poll failed, no reply", r->name);
   }
   chanEnqueueSoon(msg);
@@ -3631,6 +3711,14 @@ void MyMesh::pollService() {
     pollAbort();
     return;
   }
+  {   // keys loaded at boot without a clock: the 14 day 'stale' count starts when the clock is first valid
+    uint32_t rtc0 = getRTCClock()->getCurrentTime();
+    if (rtc0 >= CLOCK_VALID_AFTER) {
+      for (int i = 0; i < POLL_MAX_REPS; i++) {
+        if (poll_reps[i].used && poll_reps[i].added == 0) poll_reps[i].added = rtc0;
+      }
+    }
+  }
   if (poll_cur >= 0) {
     PollRep* r = &poll_reps[poll_cur];
     if (r->state == PS_IDLE) {
@@ -3659,30 +3747,167 @@ void MyMesh::pollService() {
   if (chan_q_n >= CHAN_Q_MAX - 1) return;   // the result must have room on the channel queue
   if (poll_gap_on && millisHasNowPassed(poll_gap_until)) poll_gap_on = false;
   int pick = -1;
-  for (int i = 0; i < POLL_MAX_REPS; i++) {
+  for (int i = 0; i < POLL_MAX_REPS; i++) {   // polls asked for by a command first: they do not wait for the gap
     const PollRep& c = poll_reps[i];
     if (!c.used || !c.pend || !millisHasNowPassed(c.due_ms)) continue;
-    if (c.pend == 1 && poll_gap_on) continue;   // an automatic poll waits out the gap after the last poll; a command does not
     if (pick < 0 || (long)(c.due_ms - poll_reps[pick].due_ms) < 0) pick = i;
+  }
+  bool scheduled = false;
+  if (pick < 0 && poll_auto && !sleeping) {
+    pick = pollScheduled();
+    scheduled = pick >= 0;
   }
   if (pick < 0) return;
   PollRep* r = &poll_reps[pick];
   r->pend = 0;
+  if (scheduled) r->manual = 0;
   poll_cur = (int8_t)pick;
   r->attempt = 0;
   r->page = 0;
   r->pretry = 0;
   uint32_t rtc = getRTCClock()->getCurrentTime();
   r->last_try = rtc;
-  // when an advert may start the next poll: a zero hop repeater after 24..36 hours (random), any other after 24 hours
-  r->next_ok = rtc + (r->hops == 0 ? (uint32_t)getRNG()->nextInt((int)POLL_ZERO_MIN_S, (int)POLL_ZERO_MAX_S + 1) : POLL_REPOLL_S);
   pollBeginPoll(r);
   self_id.calcSharedSecret(r->secret, r->pub);
   if (r->session) pollSendReq(r);   // a login worked before: try without one (the repeater may still know us)
   else pollSendLogin(r);
 }
 
-// "Polled 3: Tuna 1h, Hill 5h" (stale = false: repeaters that have been polled successfully, with the time since the last good
+// The nightly window (23:00 to 03:00 Brisbane time). Returns the slot of the repeater to poll now, or -1.
+// Inside the window the repeaters of tonight's group are planned once (spread evenly, random order); after the window has
+// closed the failure summary of that night is posted once.
+int MyMesh::pollScheduled() {
+  uint32_t nid, el;
+  uint32_t rtc = getRTCClock()->getCurrentTime();
+  if (pollNightInfo(rtc, CLOCK_VALID_AFTER, BRISBANE_UTC_OFFSET_SECS, &nid, &el)) {
+    if (poll_plan_night != nid + 1) {   // a new night: plan it (a summary that was never posted is dropped)
+      pollPlanNight(poll_reps, POLL_MAX_REPS, nid, el, (uint32_t)getRNG()->nextInt(1, 0x7FFFFFFF));
+      poll_plan_night = nid + 1;
+    }
+    if (poll_gap_on) return -1;
+    return pollNextDue(poll_reps, POLL_MAX_REPS, nid, el);
+  }
+  if (poll_plan_night != 0 && poll_sum_night != poll_plan_night && pollFailSummary(poll_plan_night)) {
+    poll_sum_night = poll_plan_night;
+  }
+  return -1;
+}
+
+// "Poll failed 4: Hill, Creek, Tuna, 1F22A0": the scheduled polls of that night that failed, packed into as many messages as
+// the channel queue has room for. Nothing is posted (and true is returned) when none failed. False = no room yet, try again later.
+bool MyMesh::pollFailSummary(uint32_t plan_id) {
+  int count = 0;
+  for (int i = 0; i < POLL_MAX_REPS; i++) {
+    if (poll_reps[i].used && poll_reps[i].night_fail == plan_id) count++;
+  }
+  if (count == 0) return true;
+  int msgs_left = CHAN_Q_MAX - (int)chan_q_n - 1;
+  if (msgs_left < 1) return false;
+  if (msgs_left > 3) msgs_left = 3;
+  int prefix = (int)strlen(_prefs.node_name) + 2;
+  if (prefix > 39) prefix = 39;
+  const int budget = CHAN_MSG_MAX - prefix;
+  char cur[CHAN_MSG_MAX + 1];
+  int clen = snprintf(cur, sizeof(cur), "Poll failed %d:", count);
+  int dropped = 0;
+  bool empty = true, header = true;
+  for (int i = 0; i < POLL_MAX_REPS; i++) {
+    const PollRep& r = poll_reps[i];
+    if (!r.used || r.night_fail != plan_id) continue;
+    int no, nn;
+    pollNameSpan(r.name, (int)strlen(r.name), &no, &nn);
+    if (nn > POLL_NAME_MAX) nn = POLL_NAME_MAX;
+    int sepl = empty ? (header ? 1 : 0) : 2;
+    if (!empty && clen + sepl + nn > budget) {
+      if (msgs_left <= 1) { dropped++; continue; }
+      chanEnqueueSoon(cur);
+      msgs_left--;
+      clen = 0;
+      cur[0] = 0;
+      header = false;
+      empty = true;
+      sepl = 0;
+    }
+    if (sepl == 1) {
+      cur[clen++] = ' ';
+    } else if (sepl == 2) {
+      cur[clen++] = ',';
+      cur[clen++] = ' ';
+    }
+    memcpy(&cur[clen], r.name + no, nn);
+    clen += nn;
+    cur[clen] = 0;
+    empty = false;
+  }
+  if (dropped > 0) {
+    char more[16];
+    int ml = snprintf(more, sizeof(more), " (+%d more)", dropped);
+    if (clen + ml <= budget) memcpy(&cur[clen], more, ml + 1);
+  }
+  chanEnqueueSoon(cur);
+  return true;
+}
+
+// ---- the list of selected keys, in flash (/poll_keys). Only the public keys are saved: everything else is rebuilt. ----
+void MyMesh::pollSaveKeys() {
+  if (_fs == NULL || poll_reps == NULL) return;
+  uint8_t buf[POLL_KEYS_MAXBYTES];
+  size_t len = pollKeysPack(poll_reps, POLL_MAX_REPS, buf, sizeof(buf));
+  if (len == 0) return;
+#if defined(NRF52_PLATFORM) || defined(STM32_PLATFORM)
+  _fs->remove(POLL_KEYS_FILE);
+  File f = _fs->open(POLL_KEYS_FILE, FILE_O_WRITE);
+#elif defined(RP2040_PLATFORM)
+  File f = _fs->open(POLL_KEYS_FILE, "w");
+#else
+  File f = _fs->open(POLL_KEYS_FILE, "w", true);
+#endif
+  if (f) {
+    f.write(buf, len);
+    f.close();
+  }
+}
+
+// at boot: the saved keys become selected repeaters again (named by the start of the key until an advert is heard, never polled yet)
+void MyMesh::pollLoadKeys() {
+  if (_fs == NULL || !_fs->exists(POLL_KEYS_FILE)) return;
+#if defined(RP2040_PLATFORM)
+  File f = _fs->open(POLL_KEYS_FILE, "r");
+#else
+  File f = _fs->open(POLL_KEYS_FILE);
+#endif
+  if (!f) return;
+  uint8_t buf[POLL_KEYS_MAXBYTES];
+  int n = f.read(buf, sizeof(buf));
+  f.close();
+  if (n <= 0) return;
+  static uint8_t keys[POLL_MAX_REPS * 32];
+  int count = pollKeysUnpack(buf, (size_t)n, keys, POLL_MAX_REPS);
+  if (count <= 0 || !pollInitReps()) return;
+  uint32_t now = getRTCClock()->getCurrentTime();
+  for (int i = 0; i < count; i++) {
+    const uint8_t* pub = &keys[i * 32];
+    if (pollFindRep(poll_reps, POLL_MAX_REPS, pub) >= 0) continue;
+    int slot = pollFreeSlot(poll_reps, POLL_MAX_REPS);
+    if (slot < 0) break;
+    PollRep* r = &poll_reps[slot];
+    memset(r, 0, sizeof(PollRep));
+    r->used = 1;
+    memcpy(r->pub, pub, 32);
+    r->added = now >= CLOCK_VALID_AFTER ? now : 0;   // (0: set when the clock is first valid, see pollService)
+    r->hops = 0xFF;
+    r->out_len = POLL_OUT_UNKNOWN;
+    snprintf(r->name, sizeof(r->name), "%02X%02X%02X", pub[0], pub[1], pub[2]);
+    for (int j = 0; j < slot; j++) {   // the same 6 characters as another: use 8
+      if (poll_reps[j].used && pollNameEq(poll_reps[j].name, r->name)) {
+        snprintf(r->name, sizeof(r->name), "%02X%02X%02X%02X", pub[0], pub[1], pub[2], pub[3]);
+        break;
+      }
+    }
+  }
+}
+
+// "Polled 3 of 12: Tuna 1h, Hill 5h" (stale = false: repeaters that have been polled successfully, with the time since the last good
 // poll) or "Stale 2: Hill adv 20d poll 20d, Creek adv 3d poll never" (stale = true: selected repeaters with no good poll
 // for 14 days, with the time since their last advert). Packed into as many messages as the channel queue has room for.
 void MyMesh::pollListReply(bool stale) {
@@ -3704,7 +3929,16 @@ void MyMesh::pollListReply(bool stale) {
     return;
   }
   char cur[CHAN_MSG_MAX + 1];
-  int clen = snprintf(cur, sizeof(cur), stale ? "Stale %d:" : "Polled %d:", count);
+  int clen;
+  if (stale) {
+    clen = snprintf(cur, sizeof(cur), "Stale %d:", count);
+  } else {
+    int total = 0;   // every selected repeater, polled or not
+    for (int i = 0; i < POLL_MAX_REPS; i++) {
+      if (poll_reps[i].used) total++;
+    }
+    clen = snprintf(cur, sizeof(cur), "Polled %d of %d:", count, total);
+  }
   int msgs_left = CHAN_Q_MAX - (int)chan_q_n - 1;
   if (msgs_left < 1) msgs_left = 1;
   int dropped = 0;
@@ -3756,22 +3990,26 @@ void MyMesh::pollListReply(bool stale) {
   chanEnqueueSoon(cur);
 }
 
-// A repeater that is in the command channel ledger (CmdBot.h) is not polled: the ledger already reports it. Called after every
-// command channel message has been heard (the ledger may have just learned a name). Matching is by name, ignoring case, as the
-// ledger does. The poll's slot is cleared exactly as "!poll remove" does, and the channel is told.
+// A repeater that is in the command channel ledger (CmdBot.h) AND has answered an snr request (so it can answer the relayed
+// commands itself) is not polled any more: it is dropped, the key is removed from flash, and the channel is told. A repeater
+// that is only in the ledger (it posts, but cannot answer snr yet) stays selected. Called after every command channel message has
+// been heard. Matching is by name, ignoring case, as the ledger does.
 void MyMesh::pollForgetLedger() {
   if (poll_reps == NULL || !pollEnabled()) return;
+  bool dropped = false;
   for (int i = 0; i < POLL_MAX_REPS; i++) {
     PollRep& r = poll_reps[i];
-    if (!r.used || r.name[0] == 0 || cbFind(r.name) == NULL) continue;
+    if (!r.used || r.name[0] == 0 || !cbSnrAnswered(r.name)) continue;
     char msg[CHAN_MSG_MAX + 1];
     int no, nn;
     pollNameSpan(r.name, (int)strlen(r.name), &no, &nn);   // said without padding
-    snprintf(msg, sizeof(msg), "%.*s is in the ledger, removed from poll", nn, r.name + no);
+    snprintf(msg, sizeof(msg), "%.*s answered snr, removed from poll", nn, r.name + no);
     if (poll_cur == i) poll_cur = -1;
     memset(&r, 0, sizeof(PollRep));
     chanEnqueueSoon(msg);
+    dropped = true;
   }
+  if (dropped) pollSaveKeys();
 }
 
 // ---- the poll commands on the command channel: "!poll ..." (args = the text after "poll ") ----
@@ -3906,6 +4144,86 @@ void MyMesh::pollChannelCommand(const char* args) {
     return;
   }
 
+  if (strncmp(args, "neighbours ", 11) == 0 || strncmp(args, "neighbors ", 10) == 0) {
+    // !poll neighbours Tuna|key: the stored reply, in the form a repeater gives to <neighbours>: "Tuna: Neighbours 12, best A3F122
+    // +8.50dB, 7BC011 +6.00dB, 1F22A0 +4.50dB". !poll neighbours all: "Tuna 12, Hill 7, ... (N polled)". Nothing is polled by this.
+    const char* p = args + (strncmp(args, "neighbours ", 11) == 0 ? 11 : 10);
+    while (*p == ' ') p++;
+    if (*p == 0) {
+      chanEnqueueSoon("Err - poll neighbours <all|name|key>");
+      return;
+    }
+    if (pollNameEq(p, "all")) {
+      char cur[CHAN_MSG_MAX + 1];
+      int clen = 0, shown = 0, dropped = 0, with_data = 0;
+      int msgs_left = CHAN_Q_MAX - (int)chan_q_n - 1;
+      if (msgs_left < 1) msgs_left = 1;
+      cur[0] = 0;
+      for (int i = 0; i < POLL_MAX_REPS; i++) {
+        const PollRep& r = poll_reps[i];
+        if (!r.used || !r.ok) continue;
+        with_data++;
+        char item[POLL_NAME_MAX + 12];
+        int no, nn;
+        pollNameSpan(r.name, (int)strlen(r.name), &no, &nn);
+        int il = snprintf(item, sizeof(item), "%.*s %d", nn, r.name + no, (int)(r.total > r.nn ? r.total : r.nn));
+        if (il >= (int)sizeof(item)) il = (int)sizeof(item) - 1;
+        if (clen > 0 && clen + 2 + il > budget) {   // this message is full: send it and start the next, if the queue has room
+          if (msgs_left <= 1) {
+            dropped++;
+            continue;
+          }
+          chanEnqueueSoon(cur);
+          clen = 0;
+          cur[0] = 0;
+          msgs_left--;
+        }
+        if (clen > 0) {
+          memcpy(&cur[clen], ", ", 2);
+          clen += 2;
+        }
+        memcpy(&cur[clen], item, il + 1);
+        clen += il;
+        shown++;
+      }
+      if (with_data == 0) {
+        chanEnqueueSoon("No poll data");
+        return;
+      }
+      char tail[32];
+      int tl = dropped > 0 ? snprintf(tail, sizeof(tail), " (%d polled, %d not shown)", with_data, dropped)
+                           : snprintf(tail, sizeof(tail), " (%d polled)", with_data);
+      if (clen + tl <= budget) {
+        memcpy(&cur[clen], tail, tl + 1);
+        clen += tl;
+      } else if (msgs_left > 1) {
+        chanEnqueueSoon(cur);
+        memcpy(cur, tail + 1, tl);   // without the leading space
+      }
+      chanEnqueueSoon(cur);
+      return;
+    }
+    int first = -1;
+    int mn = pollMatchReps(poll_reps, p, &first);
+    if (mn > 1) {
+      snprintf(msg, sizeof(msg), "%s: more than one repeater, use more of the key", p);
+    } else if (mn == 0) {
+      snprintf(msg, sizeof(msg), "%s: not selected", p);
+    } else if (!poll_reps[first].ok) {
+      snprintf(msg, sizeof(msg), "%s: not polled yet", poll_reps[first].name);
+    } else {
+      const PollRep& r = poll_reps[first];
+      int no, nn;
+      pollNameSpan(r.name, (int)strlen(r.name), &no, &nn);
+      int limit = budget - nn - 2;
+      char sum[CHAN_MSG_MAX];
+      pollSummaryText(&r, sum, sizeof(sum), limit);
+      snprintf(msg, sizeof(msg), "%.*s: %s", nn, r.name + no, sum);
+    }
+    chanEnqueueSoon(msg);
+    return;
+  }
+
   if (strcmp(args, "stale") == 0) {   // !poll stale: selected repeaters with no good poll for 14 days or more
     pollListReply(true);
     return;
@@ -3924,12 +4242,13 @@ void MyMesh::pollChannelCommand(const char* args) {
       snprintf(msg, sizeof(msg), "OK - %s removed", poll_reps[first].name);
       if (poll_cur == first) poll_cur = -1;
       memset(&poll_reps[first], 0, sizeof(PollRep));
+      pollSaveKeys();
     }
     chanEnqueueSoon(msg);
     return;
   }
 
-  if (strncmp(args, "auto ", 5) == 0) {   // !poll auto on|off: polling after adverts (polls told by a command are not affected)
+  if (strncmp(args, "auto ", 5) == 0) {   // !poll auto on|off: the nightly polling window (polls told by a command are not affected)
     const char* p = args + 5;
     while (*p == ' ') p++;
     if (pollNameEq(p, "on")) poll_auto = true;
@@ -3951,8 +4270,8 @@ void MyMesh::pollChannelCommand(const char* args) {
     }
     uint8_t pub[32];
     int slot = -1, seen_i = -1, first = -1;
-    if (!(strlen(p) == 64 && pollParseHex(p, pub, 32) == 32) && cbFind(p) != NULL) {   // a name that is in the cmdbot ledger
-      snprintf(msg, sizeof(msg), "%s is in the ledger, not added to poll", p);
+    if (!(strlen(p) == 64 && pollParseHex(p, pub, 32) == 32) && cbSnrAnswered(p)) {   // a name that is in the cmdbot ledger and has answered snr
+      snprintf(msg, sizeof(msg), "%s has answered snr, not added to poll", p);
       chanEnqueueSoon(msg);
       return;
     }
@@ -3987,8 +4306,8 @@ void MyMesh::pollChannelCommand(const char* args) {
         chanEnqueueSoon(msg);
         return;
       }
-      if (seen_i >= 0 && cbFind(poll_seen[seen_i].name) != NULL) {   // heard by another name or key start, but its name is in the ledger
-        snprintf(msg, sizeof(msg), "%s is in the ledger, not added to poll", poll_seen[seen_i].name);
+      if (seen_i >= 0 && cbSnrAnswered(poll_seen[seen_i].name)) {   // heard by another name or key start, but its name is in the ledger and has answered snr
+        snprintf(msg, sizeof(msg), "%s has answered snr, not added to poll", poll_seen[seen_i].name);
         chanEnqueueSoon(msg);
         return;
       }
@@ -4024,6 +4343,7 @@ void MyMesh::pollChannelCommand(const char* args) {
       }
       is_new = true;
     }
+    if (is_new) pollSaveKeys();
     if (!pollQueueNow(slot)) {
       snprintf(msg, sizeof(msg), "%s: already polling", poll_reps[slot].name);
     } else {
@@ -4035,7 +4355,7 @@ void MyMesh::pollChannelCommand(const char* args) {
 
   // !poll Tuna: poll a selected repeater now, ignoring the timers (it counts as a poll for the timers)
   if (*args == 0) {
-    chanEnqueueSoon("Err - poll add|remove <name|key>, poll <name>, poll snr <id> <all|name>, poll repeaters <all|name>, poll stale, poll auto on|off");
+    chanEnqueueSoon("Err - poll add|remove <name|key>, poll <name>, poll snr <id> <all|name>, poll neighbours <all|name|key>, poll repeaters <all|name>, poll stale, poll auto on|off");
     return;
   }
   int first = -1;
@@ -4052,39 +4372,74 @@ void MyMesh::pollChannelCommand(const char* args) {
   chanEnqueueSoon(msg);
 }
 
-// A relayed "!snr 2F1E all" (or "!snr 2F1E Name"): the selected repeaters answer too. Their answers are added to the real
-// ones, in the same form, so the result reads as one list. For 'all' only the repeaters that heard the id are added; for one named
-// repeater its "not heard" is added too. (relayDeliver calls this.)
-void MyMesh::pollRelayMerge() {
+// selected repeaters whose key starts with the target, when the target is 4 to 20 hex characters (a key typed as the target of a
+// relayed command). Returns how many.
+int MyMesh::pollKeyTarget(const char* target) {
+  if (poll_reps == NULL) return 0;
+  size_t tl = strlen(target);
+  uint8_t hx[32];
+  if (tl < 4 || tl > 20) return 0;
+  int hn = pollParseHex(target, hx, 32);
+  if (hn < 2) return 0;
+  int c = 0;
+  for (int i = 0; i < POLL_MAX_REPS; i++) {
+    if (poll_reps[i].used && memcmp(poll_reps[i].pub, hx, hn) == 0) c++;
+  }
+  return c;
+}
+
+// A relayed "!snr 2F1E all" / "!snr 2F1E Name" or "!neighbours all" / "!neighbours Name|key": the selected repeaters answer too,
+// from their last good poll, in exactly the form of a real answer (nothing shows which is which). relayDeliver mixes them with the
+// real answers. The want-th (0 based) answer that belongs in the list is copied to *out (out = NULL: only count). *elig = how many
+// answers there are to show, *nh = polled repeaters that say "not heard" to an 'all' snr request (only counted).
+// A repeater that answered for itself is not added again. A selected repeater with no good poll yet adds nothing.
+void MyMesh::pollRelayScan(int want, RelayEntry* out, int* elig, int* nh) {
+  *elig = 0;
+  *nh = 0;
   if (poll_reps == NULL || relay_unsent || relay_conflict) return;
-  if (strncmp(relay_line, "snr ", 4) != 0) return;
+  bool is_snr = strncmp(relay_line, "snr ", 4) == 0;
+  bool is_neigh = relayLineNeighbours(relay_line);
   uint8_t key[3];
-  int klen = parseHexId(&relay_line[4], key);
-  if (klen == 0) return;
+  int klen = 0;
+  if (is_snr) {
+    klen = parseHexId(&relay_line[4], key);
+    if (klen == 0) return;
+  } else if (!is_neigh) {
+    return;
+  }
+  uint8_t hx[32];
+  int hn = 0;
+  if (!relay_all && strlen(relay_target) >= 4) hn = pollParseHex(relay_target, hx, 32);
   uint32_t now = getRTCClock()->getCurrentTime();
-  for (int pass = 0; pass < (relay_all ? 1 : 2); pass++) {   // 'all': only the repeaters that heard the id; a named repeater may say "not heard"
-    for (int i = 0; i < POLL_MAX_REPS; i++) {
-      const PollRep& r = poll_reps[i];
-      if (!r.used || !r.ok) continue;
-      if (!relay_all && !pollNameEq(relay_target, r.name)) continue;
-      char txt[100];
-      int kind = pollSnrText(&r, key, klen, now, CLOCK_VALID_AFTER, txt, sizeof(txt));
-      if ((pass == 0) != (kind == POLL_ANS_FOUND)) continue;
-      bool dup = false;   // a repeater that answered itself is not added twice
-      for (int e = 0; e < relay_count; e++) {
-        if (pollNameEq(relay_ent[e].name, r.name)) dup = true;
-      }
-      if (dup) continue;
-      if (relay_count >= BOT_RELAY_REPLIES) {
-        if (relay_over < 255) relay_over++;
+  for (int i = 0; i < POLL_MAX_REPS; i++) {
+    const PollRep& r = poll_reps[i];
+    if (!r.used || !r.ok) continue;
+    if (!relay_all && !pollNameEq(relay_target, r.name) && !(hn >= 2 && memcmp(r.pub, hx, hn) == 0)) continue;
+    bool dup = false;   // a repeater that answered itself is not added twice
+    for (int e = 0; e < relay_count; e++) {
+      if (pollNameEq(relay_ent[e].name, r.name)) dup = true;
+    }
+    if (dup) continue;
+    char txt[BOT_RELAY_TEXT_MAX + 1];
+    if (is_snr) {
+      char t[100];
+      int kind = pollSnrText(&r, key, klen, now, CLOCK_VALID_AFTER, t, sizeof(t));
+      if (kind == POLL_ANS_NOTINLIST) continue;
+      if (kind == POLL_ANS_NOTHEARD && relay_all) {   // 'all' does not show "not heard"
+        (*nh)++;
         continue;
       }
-      RelayEntry& en = relay_ent[relay_count++];
+      relayCopyCut(txt, BOT_RELAY_TEXT_MAX, t, (int)strlen(t));
+    } else {
+      pollSummaryText(&r, txt, sizeof(txt), BOT_RELAY_TEXT_MAX);
+    }
+    if (out != NULL && *elig == want) {
       int no, nn;
       pollNameSpan(r.name, (int)strlen(r.name), &no, &nn);   // shown without padding
-      relayCopyCut(en.name, BOT_RELAY_NAME_MAX, r.name + no, nn);
-      relayCopyCut(en.text, BOT_RELAY_TEXT_MAX, txt, (int)strlen(txt));
+      relayCopyCut(out->name, BOT_RELAY_NAME_MAX, r.name + no, nn);
+      relayCopyCut(out->text, BOT_RELAY_TEXT_MAX, txt, (int)strlen(txt));
     }
+    (*elig)++;
   }
 }
 
@@ -4142,12 +4497,146 @@ void MyMesh::cmdbotHear(const char* text, uint32_t ts) {
       }
     }
   }
+  {   // "!sleep cycle off Tuna": a command for the trail bot (not a question for the ledger bot): it sends <sleep cycle off Tuna> when Tuna is awake
+    const char* b = strstr(text, ": ");
+    if (b != NULL) {
+      int nl = (int)(b - text);
+      b += 2;
+      while (*b == ' ') b++;
+      if (b[0] == '!') {
+        const char* c = b + 1;
+        while (*c == ' ') c++;
+        static const char* const words[] = {"sleep", "cycle", "off"};
+        bool match = true;
+        for (int w = 0; w < 3 && match; w++) {
+          size_t wl = strlen(words[w]);
+          for (size_t k = 0; k < wl; k++) {
+            if (lowerc((unsigned char)c[k]) != words[w][k]) { match = false; break; }
+          }
+          if (!match) break;
+          c += wl;
+          if (*c != ' ' && !(w == 2 && *c == 0)) { match = false; break; }   // (no name after "off" is answered with the usage)
+          while (*c == ' ') c++;
+        }
+        if (match) {
+          bool own = nl == (int)strlen(_prefs.node_name) && strncmp(text, _prefs.node_name, nl) == 0;
+          if (pollEnabled() && !own && ts > last_cmd_ts) {   // only a trail bot answers; a replayed command is ignored
+            last_cmd_ts = ts;
+            char nm[SLEEPOFF_NAME_MAX + 2];
+            snprintf(nm, sizeof(nm), "%s", c);
+            int ml = (int)strlen(nm);
+            while (ml > 0 && nm[ml - 1] == ' ') nm[--ml] = 0;
+            sleepOffCommand(nm);
+          }
+          return;
+        }
+      }
+    }
+  }
+  sleepOffHear(text);   // a pending '!sleep cycle off': did that repeater just wake up, or answer?
   uint32_t now = cmdbotNow();
   uint32_t rtc = getRTCClock()->getCurrentTime();
   int32_t sod = rtc < CLOCK_VALID_AFTER ? -1 : (int32_t)((rtc + BRISBANE_UTC_OFFSET_SECS) % 86400UL);
   const char* q = cbHear(text, now, _prefs.node_name, sod);
   pollForgetLedger();   // the ledger may have just learned a repeater that was being polled
   if (q != NULL) cmdbotAnswer(q, sod);
+}
+
+// ---- "!sleep cycle off Tuna" on the command channel ----
+// A repeater on a sleep cycle only hears the channel for 3 minutes in every hour. The bot waits for that window: it sends
+// <sleep cycle off Tuna> at once if the ledger says Tuna is awake, and otherwise when Tuna's wake message ("Awake for ...") is heard.
+// It sends once more a minute later if there was no answer, and tries again in the next awake window, for up to 65 minutes.
+// Tuna's own "sleep cycle stopped" (or "sleep cycle not running") ends it. If it never gets through the bot posts
+// "Tuna: sleep cycle off not delivered". One repeater at a time per command ('all' is not supported).
+void MyMesh::sleepOffCommand(const char* name) {
+  if (!chan_key_set) return;
+  if (name[0] == 0 || pollNameEq(name, "all")) {
+    chanEnqueueSoon("Err - !sleep cycle off <name>, one repeater at a time");
+    return;
+  }
+  if (relayNameEq(name, (int)strlen(name), _prefs.node_name)) {   // this repeater itself: it can run it at once
+    char lc[24], lr[160];
+    strcpy(lc, "sleep cycle off");
+    lr[0] = 0;
+    from_channel = true;
+    cmd_hops = -1;
+    handleCommand(0, lc, lr);
+    from_channel = false;
+    if (lr[0]) chanEnqueueSoon(lr);
+    return;
+  }
+  SleepOff* use = NULL;
+  for (int i = 0; i < SLEEPOFF_MAX; i++) {
+    if (sleepoff[i].used && pollNameEq(sleepoff[i].name, name)) { use = &sleepoff[i]; break; }
+  }
+  if (use == NULL) {
+    for (int i = 0; i < SLEEPOFF_MAX; i++) {
+      if (!sleepoff[i].used) { use = &sleepoff[i]; break; }
+    }
+  }
+  if (use == NULL) {
+    chanEnqueueSoon("sleep cycle off: too many waiting, try again later");
+    return;
+  }
+  memset(use, 0, sizeof(SleepOff));
+  use->used = true;
+  snprintf(use->name, sizeof(use->name), "%s", name);
+  use->deadline_ms = futureMillis(SLEEPOFF_WAIT_MS);
+  use->quiet_until_ms = millis();   // the ledger may trigger the first send at once (sleepOffService)
+}
+
+void MyMesh::sleepOffSend(SleepOff* s) {
+  char cmd[CHAN_MSG_MAX + 1];
+  snprintf(cmd, sizeof(cmd), "<sleep cycle off %s>", s->name);
+  chanEnqueueSoon(cmd);
+  s->win_sends++;
+  s->retry_ms = futureMillis(SLEEPOFF_RETRY_MS);
+  s->quiet_until_ms = futureMillis(SLEEPOFF_QUIET_MS);
+}
+
+// every command channel message: Tuna's wake message sends the command at once; Tuna's answer ends the wait
+void MyMesh::sleepOffHear(const char* text) {
+  const char* body = strstr(text, ": ");
+  if (body == NULL) return;
+  int nlen = (int)(body - text);
+  body += 2;
+  while (*body == ' ') body++;
+  for (int i = 0; i < SLEEPOFF_MAX; i++) {
+    SleepOff* s = &sleepoff[i];
+    if (!s->used || !relayNameEq(text, nlen, s->name)) continue;
+    if (strcmp(body, "sleep cycle stopped") == 0 || strcmp(body, "sleep cycle not running") == 0) {
+      s->used = false;   // it answered: done (the repeater said it itself)
+    } else if (strncmp(body, "Awake for ", 10) == 0) {   // it has just woken: its 3 minutes start now
+      s->win_sends = 0;
+      sleepOffSend(s);
+    }
+  }
+}
+
+void MyMesh::sleepOffService() {
+  for (int i = 0; i < SLEEPOFF_MAX; i++) {
+    SleepOff* s = &sleepoff[i];
+    if (!s->used) continue;
+    if (millisHasNowPassed(s->deadline_ms)) {
+      char msg[CHAN_MSG_MAX + 1];
+      snprintf(msg, sizeof(msg), "%s: sleep cycle off not delivered", s->name);
+      chanEnqueueSoon(msg);
+      s->used = false;
+      continue;
+    }
+    if (chan_q_n >= CHAN_Q_MAX - 1) continue;   // room for the command
+    uint32_t wi, since;
+    CbRep* r = cbFind(s->name);
+    int st = r != NULL ? cbSleepState(r, cmdbotNow(), &wi, &since) : 0;
+    if (s->win_sends == 1 && millisHasNowPassed(s->retry_ms)) {   // no answer yet: once more in the same window (if it can still hear)
+      if (st != 2) sleepOffSend(s);
+      s->win_sends = 0;   // that window is finished
+      continue;
+    }
+    if (s->win_sends == 0 && st == 1 && millisHasNowPassed(s->quiet_until_ms)) {   // the ledger says it is awake right now
+      sleepOffSend(s);
+    }
+  }
 }
 
 void MyMesh::cmdbotAnswer(const char* q, int32_t sod) {
@@ -5646,6 +6135,7 @@ void MyMesh::loop() {
   if (!sleeping) botService();    // post queued trail bot replies while the radio is awake
   if (!sleeping) relayService();  // trail bot relay: collect the replies, then queue the results
   if (!sleeping) pollService();   // poll bot: start a due poll, wait for its answers, post the result
+  if (!sleeping) sleepOffService();   // '!sleep cycle off <name>': send it when that repeater is awake
 
   // A packet leaves the send queue when its transmission STARTS, and the transmission takes seconds.
   // So after the last queued send, stay awake for a quiet period before the radio may go to sleep.

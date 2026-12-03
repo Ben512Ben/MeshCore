@@ -76,6 +76,7 @@ static const WildCat WILD_CATS[] = {
   {"Wildlife calendar", "wildlife calendar|nature calendar|seasons|wildlife seasons", 3},   // 22
   {"Tracks and signs", "tracks and signs|animal tracks|footprints|scats|animal signs", 3},   // 23
   {"Wildlife care", "wildlife care|wildlife rules|wildlife help|caring for wildlife", 3},   // 24
+  {"Bush legends", "bush legends|legends|legend|cryptids|cryptid|folklore|bush folklore|tall tales|bush tales", 3},   // 25
 };
 #define WILD_CAT_COUNT ((int)(sizeof(WILD_CATS) / sizeof(WILD_CATS[0])))
 
@@ -390,5 +391,10 @@ static const Wild WILDLIFE[] = {
   {24, "Watching wildlife", "wildlife etiquette|wildlife photography|photographing wildlife|wildlife viewing", "Keep your distance, move slowly, no flash at night, avoid nests and dens, never chase."},
   {24, "Koala on the ground", "koala on ground|koala on the track|koala on the road|koala crossing", "Keep dogs away and give it space. If it looks injured or is on a road, call 1300 264 625."},
   {24, "Wildlife hotline", "report wildlife|wildlife incident|parks wildlife hotline|qld parks wildlife hotline", "Qld parks wildlife hotline 1300 130 372: incidents and marine strandings (option 1)."},
+  // ---- Bush legends (told as the stories are told: description only; Aboriginal stories are told with respect)
+  {25, "Yowie", "yowies", "A tall, hairy ape-like figure said to roam the bush and ranges of eastern Australia.~Stories of a hairy bush man go back to Aboriginal tradition, and sightings are still reported today."},
+  {25, "Drop bear", "drop bears|dropbear|dropbears", "A giant, fanged, meat-eating marsupial said to drop from gum trees onto people walking below.~Visitors are told to wear forks in their hair or Vegemite behind the ears to keep it away."},
+  {25, "Bunyip", "bunyips", "A fearsome water creature of Aboriginal stories, said to lurk in swamps, creeks and billabongs.~Accounts differ, from a seal-like beast to one with a long neck, often said to be heard calling at night."},
+  {25, "Queensland tiger", "queensland tigers|qld tiger|qld tigers|north queensland tiger|marsupial tiger|yarri", "A striped, dog-sized, cat-like predator said to prowl the bush of north Queensland.~Reports go back to the 1800s. Some tales link it to the marsupial lion that lived in Queensland long ago."},
 };
 #define WILD_COUNT ((int)(sizeof(WILDLIFE) / sizeof(WILDLIFE[0])))
