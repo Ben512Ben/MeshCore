@@ -2,6 +2,11 @@
 #include "HikeBot.h"    // one bot for every "!" message: trails, hiking help, signal test and chat (uses TrailBot.h, ChatBot.h)
 #include "CmdBot.h"     // command channel bot: remembers what the repeaters post there and answers "!" questions (pure functions)
 #include "PollBot.h"    // poll bot: neighbour lists of selected repeaters (pure functions; the radio side is in the "poll bot" section below)
+#include "DriftClock.h"  // the clock the mesh reads: hardware clock + software drift correction (main.cpp passes it in)
+#include "ConvBot.h"    // conversational command bot: sentences to requests (pure functions; the radio side is in the "remote management" section)
+#if defined(ESP32) && defined(WIKI_ENABLED)
+  #include "WikiNet.h"  // WiFi + HTTPS fetch for the hike bot's Wikipedia lookups (ESP32 only, switched on in platformio.ini)
+#endif
 #include <new>
 #include <algorithm>
 #ifdef HELTEC_LORA_V4
@@ -755,6 +760,7 @@ void MyMesh::onPeerDataRecv(mesh::Packet *packet, uint8_t type, int sender_idx, 
   int i = matching_peer_indexes[sender_idx];
   if (i >= 0 && (i & POLL_PEER_FLAG)) {   // an answer from a repeater being polled
     if (type == PAYLOAD_TYPE_RESPONSE) pollOnResponse(i & 0xFF, data, len);
+    else if (type == PAYLOAD_TYPE_TXT_MSG) pollOnText(i & 0xFF, data, len);   // the reply to a CLI command
     return;
   }
   if (i < 0 || i >= acl.getNumClients()) { // get from our known_clients table (sender SHOULD already be known in this context)
@@ -874,6 +880,7 @@ bool MyMesh::onPeerPathRecv(mesh::Packet *packet, int sender_idx, const uint8_t 
         pr->out_len = POLL_OUT_UNKNOWN;
       }
       if (extra_type == PAYLOAD_TYPE_RESPONSE) pollOnResponse(s, extra, extra_len);
+      else if (extra_type == PAYLOAD_TYPE_TXT_MSG) pollOnText(s, extra, extra_len);
     }
     return false;   // no reciprocal path
   }
@@ -1086,6 +1093,28 @@ MyMesh::MyMesh(mesh::MainBoard &board, mesh::Radio &radio, mesh::MillisecondCloc
   poll_cur = -1;
   poll_gap_on = false;
   poll_gap_until = 0;
+  drift = NULL;
+  clk.init();
+  last_clk_ts = 0;
+  last_cmd_post_ts = 0;
+  clk_note_ms = 0;
+  memset(rj_q, 0, sizeof(rj_q));
+  memset(&rj_cur, 0, sizeof(rj_cur));
+  poll_ask_who = 0;
+  poll_ask_slot = -1;
+  poll_ask_topic = 0;
+  poll_ask_idlen = 0;
+  for (int i = 0; i < POLL_MAX_REPS; i++) { rc_held[i] = NULL; rc_held_len[i] = 0; rc_held_pos[i] = 0; }
+  memset(later_q, 0, sizeof(later_q));
+  memset(later_note_who, 0, sizeof(later_note_who));
+  later_note_n = 0;
+  memset(&tfetch, 0, sizeof(tfetch));
+  memset(&wk, 0, sizeof(wk));
+  wk_next_ms = 0;
+  memset(wk_more, 0, sizeof(wk_more));
+  wifi_on = false;
+  wifi_ssid[0] = 0;
+  wifi_pass[0] = 0;
   chan_q_n = 0;
   chan_enq_count = 0;
   reboot_pending = false;
@@ -1095,6 +1124,7 @@ MyMesh::MyMesh(mesh::MainBoard &board, mesh::Radio &radio, mesh::MillisecondCloc
   report_armed = false;
   report_due_at = 0;
   last_cmd_ts = 0;
+  last_bang_ts = 0;
   from_channel = false;
   sleep_target_at = 0;
   sleep_target_abs = false;
@@ -1188,7 +1218,9 @@ void MyMesh::begin(FILESYSTEM *fs) {
   loadBotKey();       // trail bot key saved by 'botchan set' (the bot itself stays off until 'botchan on')
   loadTestKeys();     // test channel keys saved by 'testchan set' (they stay off until 'testchan on')
   loadCalcKey();      // calculator channel key saved by 'calcchan set' (it stays off until 'calcchan on')
-  pollLoadKeys();     // the selected poll repeaters (keys only) saved by 'poll add' / 'poll remove'
+  pollLoadKeys();     // the selected poll repeaters (keys and passwords) saved by 'add' / 'remove'
+  wifiSaveLoad(false);   // WiFi name, password and on / off saved by '!wifi'
+  clockSaveLoad(false);  // the clock's drift correction (ppm) learned earlier
 
   // establish default-scope
   {
@@ -2229,6 +2261,10 @@ bool MyMesh::postChannel(const char* text) {
   if (!chan_key_set) return false;
   uint8_t temp[5 + CHAN_MSG_MAX + 40];
   uint32_t ts = getRTCClock()->getCurrentTime();
+  if (text[0] == '<') {   // a command for the repeaters: its stamp must be newer than the last one they accepted from us
+    if (ts <= last_cmd_post_ts) ts = last_cmd_post_ts + 1;
+    last_cmd_post_ts = ts;
+  }
   last_post_ts = ts;   // (trail bot relay: see relayPosted)
   memcpy(temp, &ts, 4);
   temp[4] = 0;   // TXT_TYPE_PLAIN
@@ -2764,6 +2800,13 @@ void MyMesh::handleBotMessage(const char* text, int hops, float snr, int rssi, u
   chatCleanName(text, slen, nm);
   uint16_t who = chatHash(nm, (int)strlen(nm));                     // the same id the bot's memory of people uses
   if (botUserBlocked(who)) return;                                  // this person: one answer per 10 s at most
+  if (wk.on && wk.who == who) return;                               // their Wikipedia lookup is still running
+  if (ch == BOT_CH_BOT) {   // "!more": the next sentences of the article this person asked about
+    const char* mw = body + 1;
+    while (*mw == ' ') mw++;
+    if (lowerc((unsigned char)mw[0]) == 'm' && lowerc((unsigned char)mw[1]) == 'o' && lowerc((unsigned char)mw[2]) == 'r' && lowerc((unsigned char)mw[3]) == 'e' &&
+        (mw[4] == 0 || mw[4] == ' ' || mw[4] == '?' || mw[4] == '!') && wikiMore(who, ch)) return;
+  }
   if (ch != BOT_CH_CALC && relayRequest(body + 1, who, ch)) return;                      // a relay command ("!ver all"): posted on the command channel, answered later
   HikeCtx hc;
   memset(&hc, 0, sizeof(hc));
@@ -2778,6 +2821,9 @@ void MyMesh::handleBotMessage(const char* text, int hops, float snr, int rssi, u
   hc.seed = (uint32_t)getRNG()->nextInt(0, 65536);
   hc.test_only = (ch >= BOT_CH_TEST && ch < BOT_CH_CALC);
   hc.calc_only = (ch == BOT_CH_CALC);
+#if defined(ESP32) && defined(WIKI_ENABLED)
+  hc.wiki_ok = ch == BOT_CH_BOT && wifi_on && !sleeping && !wk.on && wikinetConnected() && millisHasNowPassed(wk_next_ms);
+#endif
   HikeRelayCmd rc[BOT_RELAY_CMD_MAX];                               // the relay commands switched on right now, for "what can you do?"
   if (ch == BOT_CH_BOT) {
     botSelfReadings(&hc.self);                                      // only the bot channel chats; the test and calc channels never need these
@@ -2794,6 +2840,7 @@ void MyMesh::handleBotMessage(const char* text, int hops, float snr, int rssi, u
   // the reply is written straight after the messages already waiting; there is always room for BOT_Q_MAX more while
   // fewer than BOT_ANS_MAX answers wait (an answer is never longer than BOT_Q_MAX messages)
   int n = hikebotReply(&hc, body + 1, bot_q + bot_q_n);
+  if (hc.wants_wiki && wikiStart(who, ch, hc.wiki_term, n > 0 ? n : 0)) return;   // the answer (or the reply written above) follows in wikiService()
   if (n <= 0) return;
   if (n > BOT_Q_MAX) n = BOT_Q_MAX;
   botCommit(ch, who, n, true);
@@ -3055,6 +3102,7 @@ bool MyMesh::relayRequest(const char* req, uint16_t who, uint8_t ch) {
 
   if (relay_active) return true;                                              // one relay at a time
   if (getRTCClock()->getCurrentTime() < CLOCK_VALID_AFTER) return true;       // a wrong clock here would be copied by the repeaters
+  if (!clockCmdOk()) return true;   // the clock must have been checked recently (by one of your messages) and be past the last command's stamp
   if (!chan_key_set || chan_q_n >= CHAN_Q_MAX - 1 || bot_ans_n >= BOT_ANS_MAX) return true;   // (room for the command and a possible report)
 
   char arg[BOT_RELAY_ARG_MAX + 1];
@@ -3558,6 +3606,9 @@ void MyMesh::pollAbort() {
     poll_reps[i].manual = 0;
   }
   poll_cur = -1;
+  memset(rj_q, 0, sizeof(rj_q));   // waiting remote jobs are dropped with the radio asleep (sleep and wake schedules stay)
+  rj_cur.used = 0;
+  poll_ask_slot = -1;
 }
 
 // an advert was heard: remember the repeater (so 'poll add <name>' can find it) and, if it is selected, update its name and route
@@ -3608,14 +3659,20 @@ void MyMesh::pollSendPacket(PollRep* r, mesh::Packet* pkt, bool direct) {
   else sendFloodScoped(default_scope, pkt, 0, _prefs.path_hash_mode + 1);
 }
 
-// login with a blank password: a repeater whose guest password is empty lets us in as a guest
+// login: with the stored password (admin only), or with a blank one (a repeater whose guest password is empty lets us in as a guest)
 // (the first try goes along the known route, if there is one; the later tries, up to POLL_TRIES in all, are flooded)
 void MyMesh::pollSendLogin(PollRep* r) {
-  uint8_t temp[4];
+  uint8_t temp[4 + POLL_PW_MAX + 2];
   uint32_t ts = getRTCClock()->getCurrentTimeUnique();
   memcpy(temp, &ts, 4);
+  int tl = 4;
+  if (r->has_pw) {   // the stored password: the repeater lets us in as admin, or not at all (never a guest fallback)
+    int pl = (int)strlen(r->pw);
+    memcpy(&temp[4], r->pw, (size_t)pl);
+    tl = 4 + pl;
+  }
   mesh::Identity dest(r->pub);
-  mesh::Packet* pkt = createAnonDatagram(PAYLOAD_TYPE_ANON_REQ, self_id, dest, r->secret, temp, sizeof(temp));
+  mesh::Packet* pkt = createAnonDatagram(PAYLOAD_TYPE_ANON_REQ, self_id, dest, r->secret, temp, tl);
   r->state = PS_WAIT_LOGIN;
   pollSendPacket(r, pkt, r->attempt == 0 && r->out_len != POLL_OUT_UNKNOWN);
 }
@@ -3668,23 +3725,79 @@ void MyMesh::pollFinish(PollRep* r, bool ok) {
     pollSummaryText(r, sum, sizeof(sum), limit);
     if (!complete && (int)strlen(sum) + 10 <= limit) strcat(sum, " (partial)");
     snprintf(msg, sizeof(msg), "%s: %s", r->name, sum);   // like 'neighbors summary', with the repeater's name in front
+    if (poll_ask_slot == (int)(r - poll_reps)) {   // a sentence asked for it: what was asked, and the person's retry state is clear
+      if (poll_ask_topic == CT_SNR && poll_ask_idlen > 0) {
+        char txt[100];
+        pollSnrText(r, poll_ask_id, poll_ask_idlen, getRTCClock()->getCurrentTime(), CLOCK_VALID_AFTER, txt, sizeof(txt));
+        snprintf(msg, sizeof(msg), "%s: %s", r->name, txt);
+      }
+      cvDone(poll_ask_who, cmdbotNow());
+      poll_ask_slot = -1;
+    }
   } else {
     r->session = 0;
+    bool asked = poll_ask_slot == (int)(r - poll_reps);
     if (!manual) return;   // a scheduled poll that failed is part of the summary posted when the window closes
-    snprintf(msg, sizeof(msg), "%s: poll failed, no reply", r->name);
+    if (asked) {   // a person is waiting: ask whether to try again
+      const char* sl = pollRouteSleeper(r);
+      snprintf(msg, sizeof(msg), "%s: no reply after %d tries%s%s. Try again?", r->name, POLL_TRIES, sl ? ", route goes through sleeping " : "", sl ? sl : "");
+      cvFailed(poll_ask_who, false, cmdbotNow());
+      poll_ask_slot = -1;
+    } else {
+      snprintf(msg, sizeof(msg), "%s: poll failed, no reply", r->name);
+    }
   }
   chanEnqueueSoon(msg);
 }
 
-// the decrypted answer of the repeater being polled: to the login, or to a neighbours request
+// how a remote job ended (rjFinish)
+enum { RJ_OK = 0, RJ_NOREPLY = 1, RJ_SENT_NOREPLY = 2, RJ_NOT_ADMIN = 3, RJ_NEEDS_ADMIN = 4 };
+
+// the decrypted answer of the repeater being polled: to the login, or to a neighbours / status / telemetry request
 void MyMesh::pollOnResponse(int slot, const uint8_t* data, size_t len) {
   if (poll_reps == NULL || slot < 0 || slot >= POLL_MAX_REPS || slot != poll_cur) return;
   PollRep* r = &poll_reps[slot];
   if (r->state == PS_WAIT_LOGIN) {
     if (len < 8 || data[4] != RESP_SERVER_LOGIN_OK) return;
     r->session = 1;
+    r->role = data[6] ? 2 : 1;   // the login reply says whether we are admin
     r->page = 0;
-    pollSendReq(r);
+    if (r->job == PJ_POLL) {
+      pollSendReq(r);
+      return;
+    }
+    // a remote job. A stored password means admin or nothing: a guest answer is a failure, never a fallback.
+    if (r->has_pw && r->role != 2) { rjFinish(r, RJ_NOT_ADMIN, NULL); return; }
+    if (r->job == PJ_CLI) {
+      if (r->role != 2) { rjFinish(r, RJ_NEEDS_ADMIN, NULL); return; }
+      pollSendCli(r, rj_cur.cli);
+    } else if (r->job == PJ_STATUS) {
+      pollSendStat(r, REQ_TYPE_GET_STATUS);
+    } else if (r->job == PJ_TELEM) {
+      pollSendStat(r, REQ_TYPE_GET_TELEMETRY_DATA);
+    }
+    return;
+  }
+  if (r->state == PS_WAIT_STAT) {   // a guest status or telemetry answer
+    uint32_t tag;
+    if (len < 8) return;
+    memcpy(&tag, data, 4);
+    if (tag != r->req_ts) return;
+    uint32_t nowb = cmdbotNow();
+    if (r->job == PJ_STATUS) {
+      RcStatus st;
+      if (!rcParseStatus(data, len, &st)) return;
+      r->facts.batt_mv = st.batt_mv; r->facts.t_batt = nowb;
+      r->facts.up_s = st.up_s; r->facts.t_up = nowb;
+      r->facts.noise = st.noise; r->facts.rssi = st.rssi; r->facts.snr4 = st.snr4; r->facts.t_stat = nowb;
+      rjFinish(r, RJ_OK, NULL);
+    } else {
+      int mv, t10;
+      if (!rcParseLpp(data, len, &mv, &t10)) return;
+      if (mv >= 0) { r->facts.batt_mv = (uint16_t)mv; r->facts.t_batt = nowb; }
+      if (t10 != -32768) { r->facts.temp10 = (int16_t)t10; r->facts.t_temp = nowb; }
+      rjFinish(r, RJ_OK, NULL);
+    }
     return;
   }
   if (r->state == PS_WAIT_REQ) {
@@ -3719,6 +3832,7 @@ void MyMesh::pollService() {
       }
     }
   }
+  wakeService(getRTCClock()->getCurrentTime());   // a repeater put to sleep whose time is up: queue its wake
   if (poll_cur >= 0) {
     PollRep* r = &poll_reps[poll_cur];
     if (r->state == PS_IDLE) {
@@ -3726,6 +3840,10 @@ void MyMesh::pollService() {
       return;
     }
     if (!millisHasNowPassed(r->deadline_ms)) return;
+    if (r->state == PS_WAIT_CLI) {   // a command that was sent is never sent a second time by itself: it may have worked
+      rjFinish(r, RJ_SENT_NOREPLY, NULL);
+      return;
+    }
     if (r->state == PS_WAIT_REQ && r->page > 0) {   // a later page did not come
       if (!r->pretry) {
         r->pretry = 1;      // ask for it once more, flooded
@@ -3739,6 +3857,8 @@ void MyMesh::pollService() {
     if (r->attempt + 1 < POLL_TRIES) {
       r->attempt++;
       pollSendLogin(r);   // the next try: flooded
+    } else if (r->job != PJ_POLL) {
+      rjFinish(r, RJ_NOREPLY, NULL);
     } else {
       pollFinish(r, false);
     }
@@ -3752,6 +3872,7 @@ void MyMesh::pollService() {
     if (!c.used || !c.pend || !millisHasNowPassed(c.due_ms)) continue;
     if (pick < 0 || (long)(c.due_ms - poll_reps[pick].due_ms) < 0) pick = i;
   }
+  if (pick < 0 && rjStartNext()) return;   // a remote command, status or telemetry request (before the scheduled polls)
   bool scheduled = false;
   if (pick < 0 && poll_auto && !sleeping) {
     pick = pollScheduled();
@@ -3762,6 +3883,7 @@ void MyMesh::pollService() {
   r->pend = 0;
   if (scheduled) r->manual = 0;
   poll_cur = (int8_t)pick;
+  r->job = PJ_POLL;
   r->attempt = 0;
   r->page = 0;
   r->pretry = 0;
@@ -3882,7 +4004,8 @@ void MyMesh::pollLoadKeys() {
   f.close();
   if (n <= 0) return;
   static uint8_t keys[POLL_MAX_REPS * 32];
-  int count = pollKeysUnpack(buf, (size_t)n, keys, POLL_MAX_REPS);
+  static uint8_t pws[POLL_MAX_REPS * 32];
+  int count = pollKeysUnpack(buf, (size_t)n, keys, pws, POLL_MAX_REPS);
   if (count <= 0 || !pollInitReps()) return;
   uint32_t now = getRTCClock()->getCurrentTime();
   for (int i = 0; i < count; i++) {
@@ -3894,6 +4017,13 @@ void MyMesh::pollLoadKeys() {
     memset(r, 0, sizeof(PollRep));
     r->used = 1;
     memcpy(r->pub, pub, 32);
+    if (pws[i * 32] != 0) {   // a stored password: logins are admin ONLY
+      memcpy(r->pw, &pws[i * 32], POLL_PW_MAX);
+      r->pw[POLL_PW_MAX] = 0;
+      r->has_pw = 1;
+    }
+    r->facts.temp10 = POLL_NO_TEMP;
+    r->facts.repeat = -1;
     r->added = now >= CLOCK_VALID_AFTER ? now : 0;   // (0: set when the clock is first valid, see pollService)
     r->hops = 0xFF;
     r->out_len = POLL_OUT_UNKNOWN;
@@ -4015,7 +4145,7 @@ void MyMesh::pollForgetLedger() {
 // ---- the poll commands on the command channel: "!poll ..." (args = the text after "poll ") ----
 void MyMesh::pollChannelCommand(const char* args) {
   if (!pollInitSeen() || !pollInitReps()) {
-    chanEnqueueSoon("poll: out of memory");
+    chanEnqueueSoon("Out of memory");
     return;
   }
   while (*args == ' ') args++;
@@ -4040,7 +4170,7 @@ void MyMesh::pollChannelCommand(const char* args) {
     p += hl;
     while (*p == ' ') p++;
     if (klen == 0 || *p == 0) {
-      chanEnqueueSoon("Err - poll snr <id> <all|name>, id is 2, 4 or 6 hex chars");
+      chanEnqueueSoon("Err - snr <id> <all|name>, id is 2, 4 or 6 hex chars");
       return;
     }
     bool to_all = pollNameEq(p, "all");
@@ -4150,7 +4280,7 @@ void MyMesh::pollChannelCommand(const char* args) {
     const char* p = args + (strncmp(args, "neighbours ", 11) == 0 ? 11 : 10);
     while (*p == ' ') p++;
     if (*p == 0) {
-      chanEnqueueSoon("Err - poll neighbours <all|name|key>");
+      chanEnqueueSoon("Err - polled neighbours <all|name|key>");
       return;
     }
     if (pollNameEq(p, "all")) {
@@ -4240,7 +4370,9 @@ void MyMesh::pollChannelCommand(const char* args) {
       snprintf(msg, sizeof(msg), "%s: not selected", p);
     } else {
       snprintf(msg, sizeof(msg), "OK - %s removed", poll_reps[first].name);
-      if (poll_cur == first) poll_cur = -1;
+      if (poll_cur == first) { poll_cur = -1; rj_cur.used = 0; }
+      if (rc_held[first] != NULL) { free(rc_held[first]); rc_held[first] = NULL; rc_held_len[first] = 0; rc_held_pos[first] = 0; }
+      for (int j = 0; j < RJ_Q_MAX; j++) if (rj_q[j].used && rj_q[j].slot == first) rj_q[j].used = 0;
       memset(&poll_reps[first], 0, sizeof(PollRep));
       pollSaveKeys();
     }
@@ -4254,18 +4386,33 @@ void MyMesh::pollChannelCommand(const char* args) {
     if (pollNameEq(p, "on")) poll_auto = true;
     else if (pollNameEq(p, "off")) poll_auto = false;
     else {
-      chanEnqueueSoon("Err - poll auto on|off");
+      chanEnqueueSoon("Err - auto on|off");
       return;
     }
-    chanEnqueueSoon(poll_auto ? "OK - poll auto on" : "OK - poll auto off");
+    chanEnqueueSoon(poll_auto ? "OK - auto on" : "OK - auto off");
     return;
   }
 
-  if (strncmp(args, "add ", 4) == 0) {   // !poll add Tuna or !poll add 64-hex-key: select it and poll it now
-    const char* p = args + 4;
-    while (*p == ' ') p++;
+  if (strncmp(args, "add ", 4) == 0) {   // !add Tuna [password] or !add 64-hex-key [password]: select it (it is not polled now)
+    const char* p0 = args + 4;
+    while (*p0 == ' ') p0++;
+    char tw[72];   // the target: the first word (a name with spaces cannot be added by name: use the key)
+    int tl = 0;
+    while (p0[tl] && p0[tl] != ' ' && tl < 70) { tw[tl] = p0[tl]; tl++; }
+    tw[tl] = 0;
+    const char* pwp = p0 + tl;
+    while (*pwp == ' ') pwp++;
+    char pwd[POLL_PW_MAX + 2];   // the password: everything after the target (it may have spaces)
+    snprintf(pwd, sizeof(pwd), "%s", pwp);
+    int pwl = (int)strlen(pwd);
+    while (pwl > 0 && pwd[pwl - 1] == ' ') pwd[--pwl] = 0;
+    if (pwl > POLL_PW_MAX) {
+      chanEnqueueSoon("Err - the password is at most 31 characters");
+      return;
+    }
+    const char* p = tw;
     if (*p == 0) {
-      chanEnqueueSoon("Err - poll add <name|key>");
+      chanEnqueueSoon("Err - add <name|key> [password]");
       return;
     }
     uint8_t pub[32];
@@ -4317,7 +4464,7 @@ void MyMesh::pollChannelCommand(const char* args) {
     if (slot < 0) {
       slot = pollFreeSlot(poll_reps, POLL_MAX_REPS);
       if (slot < 0) {   // never replaces a selected repeater
-        chanEnqueueSoon("poll: list full, remove one first");
+        chanEnqueueSoon("List full, remove one first");
         return;
       }
       PollRep* n = &poll_reps[slot];
@@ -4325,6 +4472,12 @@ void MyMesh::pollChannelCommand(const char* args) {
       n->used = 1;
       memcpy(n->pub, pub, 32);
       n->added = now;
+      n->facts.temp10 = POLL_NO_TEMP;
+      n->facts.repeat = -1;
+      if (pwd[0]) {
+        snprintf(n->pw, sizeof(n->pw), "%s", pwd);
+        n->has_pw = 1;
+      }
       n->hops = 0xFF;   // unknown until its advert is heard
       n->out_len = POLL_OUT_UNKNOWN;
       if (seen_i >= 0 && poll_seen[seen_i].name[0] == 0) seen_i = -1;   // an advert name of nothing but spaces is no name: use the key
@@ -4343,25 +4496,32 @@ void MyMesh::pollChannelCommand(const char* args) {
       }
       is_new = true;
     }
-    if (is_new) pollSaveKeys();
-    if (!pollQueueNow(slot)) {
-      snprintf(msg, sizeof(msg), "%s: already polling", poll_reps[slot].name);
+    if (is_new) {
+      pollSaveKeys();
+      snprintf(msg, sizeof(msg), "Added %s%s", poll_reps[slot].name, pwd[0] ? " (admin password saved)" : " (guest, no password)");
+    } else if (pwd[0]) {   // already added: a password updates the stored one
+      snprintf(poll_reps[slot].pw, sizeof(poll_reps[slot].pw), "%s", pwd);
+      poll_reps[slot].has_pw = 1;
+      poll_reps[slot].role = 0;
+      pollSaveKeys();
+      snprintf(msg, sizeof(msg), "%s is already added, password updated", poll_reps[slot].name);
     } else {
-      snprintf(msg, sizeof(msg), is_new ? "Added %s, polling..." : "Polling %s...", poll_reps[slot].name);
+      snprintf(msg, sizeof(msg), "%s is already added", poll_reps[slot].name);
     }
     chanEnqueueSoon(msg);
     return;
   }
 
+
   // !poll Tuna: poll a selected repeater now, ignoring the timers (it counts as a poll for the timers)
   if (*args == 0) {
-    chanEnqueueSoon("Err - poll add|remove <name|key>, poll <name>, poll snr <id> <all|name>, poll neighbours <all|name|key>, poll repeaters <all|name>, poll stale, poll auto on|off");
+    chanEnqueueSoon("Err - add <name|key> [password], remove <name|key>, poll <name>, polled neighbours <all|name|key>, snr <id> <all|name>, repeaters <all|name>, stale, auto on|off");
     return;
   }
   int first = -1;
   int n = pollMatchReps(poll_reps, args, &first);
   if (n == 0) {
-    snprintf(msg, sizeof(msg), "%s: not selected, use poll add %s", args, args);
+    snprintf(msg, sizeof(msg), "%s: not selected, use add %s", args, args);
   } else if (n > 1) {
     snprintf(msg, sizeof(msg), "%s: more than one repeater, use more of the key", args);
   } else if (!pollQueueNow(first)) {
@@ -4475,28 +4635,1408 @@ int MyMesh::searchChannelsByHash(const uint8_t* hash, mesh::GroupChannel channel
 
 // ---------------------- command channel bot ("!" questions on the command channel, see CmdBot.h) ----------------------
 // every command channel message goes through here: it updates the ledger, and a "!" question gets its answer posted
-void MyMesh::cmdbotHear(const char* text, uint32_t ts) {
-  {   // "!poll add Tuna": a command for the poll bot, not a question for the ledger bot (which stays quiet on every repeater)
-    const char* b = strstr(text, ": ");
-    if (b != NULL) {
-      int nl = (int)(b - text);
-      b += 2;
-      while (*b == ' ') b++;
-      if (b[0] == '!' && (b[1] == 'p' || b[1] == 'P') && (b[2] == 'o' || b[2] == 'O') && (b[3] == 'l' || b[3] == 'L') &&
-          (b[4] == 'l' || b[4] == 'L') && (b[5] == ' ' || b[5] == 0)) {
-        bool own = nl == (int)strlen(_prefs.node_name) && strncmp(text, _prefs.node_name, nl) == 0;
-        if (pollEnabled() && !own && ts > last_cmd_ts) {   // only a trail bot with polling on answers; a replayed command is ignored
-          last_cmd_ts = ts;
-          char args[CHAN_MSG_MAX + 1];
-          snprintf(args, sizeof(args), "%s", b + 5);
-          int al = (int)strlen(args);
-          while (al > 0 && args[al - 1] == ' ') args[--al] = 0;
-          pollChannelCommand(args);
-        }
+// ---------------------- remote management of added repeaters (RemoteCli.h, ConvBot.h) ----------------------
+// Added repeaters (!add <key> [password]) run the STANDARD firmware. With their admin password stored the bot can send them any CLI
+// command; without one it logs in as a guest and can only ask for the status block, the base telemetry and the neighbour list.
+// A job logs in (with the stored password, admin ONLY: a repeater that does not answer the login gives "no reply", never a guest
+// fallback), then sends one command and waits for the one reply. The command is never sent twice by itself (it may have worked):
+// the person is asked. Long replies go out 3 messages at a time with "!more <name>" for the rest.
+
+int MyMesh::pollFindTarget(const char* text) {
+  if (poll_reps == NULL) return -1;
+  int first = -1;
+  int n = pollMatchReps(poll_reps, text, &first);
+  if (n == 1) return first;
+  return n > 1 ? -2 : -1;
+}
+
+bool MyMesh::rcTargetThunk(void* ctx, const char* text) {
+  return ((MyMesh*)ctx)->pollFindTarget(text) >= 0;
+}
+
+bool MyMesh::rjEnqueue(int slot, uint8_t kind, uint8_t deliver, uint8_t topic, uint16_t who, const char* cli, uint32_t minutes, const uint8_t* id, uint8_t idlen) {
+  if (poll_reps == NULL || slot < 0 || slot >= POLL_MAX_REPS || !poll_reps[slot].used) return false;
+  if (rc_held[slot] != NULL) {   // a new command to this repeater: what was held for '!more' goes
+    free(rc_held[slot]);
+    rc_held[slot] = NULL;
+    rc_held_len[slot] = 0;
+    rc_held_pos[slot] = 0;
+  }
+  for (int i = 0; i < RJ_Q_MAX; i++) {
+    if (rj_q[i].used) continue;
+    RemoteJob* j = &rj_q[i];
+    memset(j, 0, sizeof(RemoteJob));
+    j->used = 1;
+    j->slot = (int8_t)slot;
+    j->kind = kind;
+    j->deliver = deliver;
+    j->topic = topic;
+    j->who = who;
+    j->minutes = minutes;
+    if (id != NULL && idlen > 0 && idlen <= 3) { memcpy(j->id, id, idlen); j->idlen = idlen; }
+    if (cli != NULL) snprintf(j->cli, sizeof(j->cli), "%s", cli);
+    return true;
+  }
+  return false;
+}
+
+// the next waiting job starts (called by pollService when nothing is running)
+bool MyMesh::rjStartNext() {
+  if (poll_reps == NULL || poll_cur >= 0) return false;
+  for (int i = 0; i < RJ_Q_MAX; i++) {
+    if (!rj_q[i].used) continue;
+    RemoteJob job = rj_q[i];
+    PollRep* r = &poll_reps[job.slot];
+    if (!r->used) { rj_q[i].used = 0; continue; }   // removed in the meantime
+    if (r->state != PS_IDLE || r->pend) continue;   // it is being polled (or is about to be): this job waits its turn
+    rj_q[i].used = 0;
+    rj_cur = job;
+    rj_cur.used = 1;
+    poll_cur = job.slot;
+    r->job = job.kind;
+    r->attempt = 0;
+    r->page = 0;
+    r->pretry = 0;
+    r->session = 0;
+    self_id.calcSharedSecret(r->secret, r->pub);
+    pollSendLogin(r);
+    return true;
+  }
+  return false;
+}
+
+// the CLI command, as a text message of type CLI data (what the repeater's own app sends). The route learned at the login is used.
+void MyMesh::pollSendCli(PollRep* r, const char* cli) {
+  uint8_t temp[5 + RC_CLI_MAX + 4];
+  uint32_t ts = getRTCClock()->getCurrentTimeUnique();
+  memcpy(temp, &ts, 4);
+  temp[4] = (TXT_TYPE_CLI_DATA << 2);
+  int l = (int)strlen(cli);
+  if (l > RC_CLI_MAX) l = RC_CLI_MAX;
+  memcpy(&temp[5], cli, (size_t)l);
+  mesh::Identity dest(r->pub);
+  mesh::Packet* pkt = createDatagram(PAYLOAD_TYPE_TXT_MSG, dest, r->secret, temp, 5 + (size_t)l);
+  r->state = PS_WAIT_CLI;
+  pollSendPacket(r, pkt, r->out_len != POLL_OUT_UNKNOWN);
+  r->deadline_ms = futureMillis(POLL_CLI_TO_MS);
+}
+
+// a status (REQ_TYPE_GET_STATUS) or base telemetry (REQ_TYPE_GET_TELEMETRY_DATA) request: a guest may ask for both
+void MyMesh::pollSendStat(PollRep* r, uint8_t req_type) {
+  uint8_t temp[13];
+  uint32_t ts = getRTCClock()->getCurrentTimeUnique();
+  memcpy(temp, &ts, 4);
+  temp[4] = req_type;
+  temp[5] = req_type == REQ_TYPE_GET_TELEMETRY_DATA ? 0xFF : 0;   // (telemetry: the inverse permission mask, all clear = base values only)
+  temp[6] = temp[7] = temp[8] = 0;
+  getRNG()->random(&temp[9], 4);
+  mesh::Identity dest(r->pub);
+  mesh::Packet* pkt = createDatagram(PAYLOAD_TYPE_REQ, dest, r->secret, temp, sizeof(temp));
+  r->req_ts = ts;
+  r->state = PS_WAIT_STAT;
+  pollSendPacket(r, pkt, r->out_len != POLL_OUT_UNKNOWN);
+}
+
+// a CLI reply from the repeater a job is talking to
+void MyMesh::pollOnText(int slot, const uint8_t* data, size_t len) {
+  if (poll_reps == NULL || slot < 0 || slot >= POLL_MAX_REPS || slot != poll_cur) return;
+  PollRep* r = &poll_reps[slot];
+  if (r->state != PS_WAIT_CLI || len < 6 || !rj_cur.used) return;
+  if ((data[4] >> 2) != TXT_TYPE_CLI_DATA) return;
+  char text[RC_CLI_MAX * 2 + 8];
+  size_t tl = len - 5;
+  if (tl > sizeof(text) - 1) tl = sizeof(text) - 1;
+  memcpy(text, &data[5], tl);
+  text[tl] = 0;
+  for (size_t k = 0; k < tl; k++) if (text[k] == 0) { text[k] = ' '; }   // (a padded block)
+  while (tl > 0 && text[tl - 1] == ' ') text[--tl] = 0;
+  bool sw = rj_cur.deliver == RD_SLEEP || rj_cur.deliver == RD_WAKE || rj_cur.deliver == RD_AUTOWAKE;
+  if (sw && rj_cur.step == 0) {   // 'set repeat off / on' answered: now read it back, in the same session
+    char lo[24];
+    rcNorm(text, lo, sizeof(lo));
+    if (strncmp(lo, "ok", 2) == 0) {
+      rj_cur.step = 1;
+      pollSendCli(r, "get repeat");
+      return;
+    }
+  }
+  rjFinish(r, RJ_OK, text);
+}
+
+// what a reply tells about the repeater (kept in RAM, each value with the time it was learned)
+void MyMesh::rjLearn(PollRep* r, const char* cli, const char* text) {
+  PollFacts* f = &r->facts;
+  uint32_t nowb = cmdbotNow();
+  char c[RC_CLI_MAX + 8];
+  rcNorm(cli, c, sizeof(c));
+  long v;
+  if (strcmp(c, "stats-core") == 0) {
+    if (rcJsonInt(text, "battery_mv", &v) && v > 0 && v < 10000) { f->batt_mv = (uint16_t)v; f->t_batt = nowb; }
+    if (rcJsonInt(text, "uptime_secs", &v) && v >= 0) { f->up_s = (uint32_t)v; f->t_up = nowb; }
+  } else if (strcmp(c, "stats-radio") == 0) {
+    if (rcJsonInt(text, "noise_floor", &v)) { f->noise = (int16_t)v; f->t_stat = nowb; }
+    if (rcJsonInt(text, "last_rssi", &v)) f->rssi = (int16_t)v;
+  } else if (strcmp(c, "get tx") == 0) {
+    if (text[0] == '-' || (text[0] >= '0' && text[0] <= '9')) { f->tx = (int8_t)atoi(text); f->t_tx = nowb; }
+  } else if (strcmp(c, "get repeat") == 0) {
+    char lo[16];
+    rcNorm(text, lo, sizeof(lo));
+    if (strcmp(lo, "on") == 0) { f->repeat = 1; f->t_rep = nowb; }
+    else if (strcmp(lo, "off") == 0) { f->repeat = 0; f->t_rep = nowb; }
+  } else if (strcmp(c, "ver") == 0) {
+    snprintf(f->ver, sizeof(f->ver), "%s", text);
+    f->t_ver = nowb;
+  } else if (strcmp(c, "get radio") == 0) {
+    snprintf(f->radio, sizeof(f->radio), "%s", text);
+    f->t_radio = nowb;
+  } else if (strcmp(c, "get name") == 0) {
+    snprintf(f->name, sizeof(f->name), "%s", text);
+    f->t_name = nowb;
+  }
+}
+
+// does the route to a pass through via (compare each hop's hash with the first bytes of via's key)?
+static bool pollRouteHasHop(const PollRep* a, const PollRep* via) {
+  if (a->out_len == POLL_OUT_UNKNOWN || a == via) return false;
+  int hsz = (a->out_len >> 6) + 1;
+  int cnt = a->out_len & 63;
+  for (int h = 0; h < cnt; h++) {
+    if ((h + 1) * hsz > POLL_PATH_MAX) break;
+    if (memcmp(&a->out_path[h * hsz], via->pub, (size_t)hsz) == 0) return true;
+  }
+  return false;
+}
+
+// the name of a sleeping repeater on r's route (it would not forward anything), or NULL
+const char* MyMesh::pollRouteSleeper(const PollRep* r) {
+  for (int i = 0; i < POLL_MAX_REPS; i++) {
+    const PollRep* o = &poll_reps[i];
+    if (o->used && o->asleep && pollRouteHasHop(r, o)) return o->name;
+  }
+  return NULL;
+}
+
+// the name of a repeater whose route goes through via (putting via to sleep cuts it off), or NULL
+const char* MyMesh::pollRouteVia(const PollRep* via) {
+  for (int i = 0; i < POLL_MAX_REPS; i++) {
+    const PollRep* o = &poll_reps[i];
+    if (o->used && pollRouteHasHop(o, via)) return o->name;
+  }
+  return NULL;
+}
+
+// ---- long replies ----
+// "Tuna: ..." in up to 3 messages (fewer when the channel queue is nearly full). When text is left, the last message ends with
+// [more, send !more Tuna] and the rest is held until '!more Tuna' (or until the next command to that repeater).
+void MyMesh::rcSendBatch(int slot) {
+  PollRep* r = &poll_reps[slot];
+  const char* text = rc_held[slot];
+  if (text == NULL) return;
+  int len = rc_held_len[slot];
+  int pos = rc_held_pos[slot];
+  int prefix = (int)strlen(_prefs.node_name) + 2;
+  if (prefix > 39) prefix = 39;
+  int budget = CHAN_MSG_MAX - prefix - (int)strlen(r->name) - 2;
+  if (budget < 30) budget = 30;
+  char foot[CB_NAME_MAX_H + 24];
+  int fl = snprintf(foot, sizeof(foot), " [more, send !more %s]", r->name);
+  int room = CHAN_Q_MAX - (int)chan_q_n - 1;
+  int cap = room < 3 ? room : 3;
+  if (cap < 1) cap = 1;
+  for (int i = 0; i < cap; i++) {
+    char chunk[CHAN_MSG_MAX + 1];
+    bool last_allowed = i == cap - 1;
+    int bud = last_allowed ? budget - fl : budget;
+    int n = rcNextChunk(text, len, &pos, bud, chunk);
+    if (n == 0) break;
+    int p2 = pos;
+    while (p2 < len && (text[p2] == ' ' || text[p2] == '\n')) p2++;
+    bool more = p2 < len;
+    char msg[CHAN_MSG_MAX + 1];
+    if (more && last_allowed) snprintf(msg, sizeof(msg), "%s: %s%s", r->name, chunk, foot);
+    else snprintf(msg, sizeof(msg), "%s: %s", r->name, chunk);
+    chanEnqueueSoon(msg);
+    if (!more) { pos = len; break; }
+  }
+  rc_held_pos[slot] = (uint16_t)pos;
+  if (pos >= len) {   // all sent
+    free(rc_held[slot]);
+    rc_held[slot] = NULL;
+    rc_held_len[slot] = 0;
+    rc_held_pos[slot] = 0;
+  }
+}
+
+void MyMesh::rcPost(int slot, const char* text, uint16_t who) {
+  (void)who;
+  if (poll_reps == NULL || slot < 0 || slot >= POLL_MAX_REPS) return;
+  if (rc_held[slot] != NULL) { free(rc_held[slot]); rc_held[slot] = NULL; }
+  size_t l = strlen(text);
+  if (l == 0) { text = "OK"; l = 2; }
+  rc_held[slot] = (char*)malloc(l + 1);
+  if (rc_held[slot] == NULL) {   // no memory: one message, cut
+    char msg[CHAN_MSG_MAX + 1];
+    snprintf(msg, sizeof(msg), "%s: %.100s", poll_reps[slot].name, text);
+    chanEnqueueSoon(msg);
+    return;
+  }
+  memcpy(rc_held[slot], text, l + 1);
+  rc_held_len[slot] = (uint16_t)(l > 4000 ? 4000 : l);
+  rc_held_pos[slot] = 0;
+  rcSendBatch(slot);
+}
+
+void MyMesh::rcMore(int slot, uint16_t who) {
+  (void)who;
+  if (poll_reps == NULL || slot < 0 || slot >= POLL_MAX_REPS || !poll_reps[slot].used) return;
+  if (rc_held[slot] == NULL) {
+    char msg[CHAN_MSG_MAX + 1];
+    snprintf(msg, sizeof(msg), "%s: nothing more", poll_reps[slot].name);
+    chanEnqueueSoon(msg);
+    return;
+  }
+  rcSendBatch(slot);
+}
+
+// ---- the end of a job ----
+void MyMesh::rjFinish(PollRep* r, int result, const char* text) {
+  int slot = (int)(r - poll_reps);
+  RemoteJob job = rj_cur;   // (kept: rj_cur is free for the next job from here on)
+  r->state = PS_IDLE;
+  r->pend = 0;
+  r->manual = 0;
+  r->session = 0;
+  rj_cur.used = 0;
+  if (poll_cur == slot) poll_cur = -1;
+  poll_gap_on = true;   // the next scheduled poll waits a little
+  poll_gap_until = futureMillis(POLL_GAP_MS / 4);
+  uint32_t nowb = cmdbotNow();
+  char msg[CHAN_MSG_MAX + 1];
+  char clean[RC_CLI_MAX * 2 + 8];
+  clean[0] = 0;
+  if (text != NULL) rcCleanReply(text, clean, sizeof(clean));
+  bool sw = job.deliver == RD_SLEEP || job.deliver == RD_WAKE || job.deliver == RD_AUTOWAKE;
+  if (sw) {
+    rjSleepDone(r, job, result, clean);
+    return;
+  }
+  if (result == RJ_OK) {
+    if (job.who) cvDone(job.who, nowb);
+    if (job.kind == PJ_CLI && clean[0]) rjLearn(r, job.cli, clean);
+    if (job.deliver == RD_CONV) {
+      char t[CHAN_MSG_MAX];
+      if (convSavedAdded(r, job.topic, true, t, sizeof(t))) {
+        chanEnqueueSoon(t);
         return;
       }
     }
+    if (job.kind == PJ_CLI) {
+      char lab[RC_CLI_MAX * 2 + 40];
+      if (strncmp(job.cli, "get ", 4) == 0 && clean[0]) {   // "get tx" answers "22": say which setting it is
+        snprintf(lab, sizeof(lab), "%s %s", job.cli + 4, clean);
+        rcPost(slot, lab, job.who);
+      } else {
+        rcPost(slot, clean[0] ? clean : "OK", job.who);
+      }
+    } else {   // a guest status / telemetry answer with nothing the question needs
+      snprintf(msg, sizeof(msg), "%s: nothing about that in the status", r->name);
+      chanEnqueueSoon(msg);
+    }
+    return;
   }
+  bool write = job.kind == PJ_CLI && rcClassify(job.cli) == RC_WRITE;
+  const char* ask = job.who ? (write && result == RJ_SENT_NOREPLY ? " Check, or send again?" : " Try again?") : "";
+  switch (result) {
+    case RJ_NOREPLY: {
+      const char* sl = pollRouteSleeper(r);
+      snprintf(msg, sizeof(msg), "%s: no reply after %d tries (%s)%s%s%s%s", r->name, POLL_TRIES,
+               r->has_pw ? "admin login failed, or out of range" : "out of range, or asleep",
+               sl ? ", route goes through sleeping " : "", sl ? sl : "", ".", ask);
+      break;
+    }
+    case RJ_SENT_NOREPLY:
+      if (write) snprintf(msg, sizeof(msg), "%s: sent, no reply. It may have worked.%s", r->name, ask);
+      else snprintf(msg, sizeof(msg), "%s: no reply.%s", r->name, ask);
+      break;
+    case RJ_NOT_ADMIN:
+      snprintf(msg, sizeof(msg), "%s: logged in, but not as admin: the stored password is a guest one", r->name);
+      ask = "";
+      break;
+    default:
+      snprintf(msg, sizeof(msg), "%s: needs the admin password, add it with !add <key> <password>", r->name);
+      ask = "";
+      break;
+  }
+  if (job.who && ask[0]) cvFailed(job.who, result == RJ_SENT_NOREPLY, nowb);
+  chanEnqueueSoon(msg);
+}
+
+// the end of a sleep ('set repeat off'), a wake ('set repeat on') or an automatic wake, with its read-back
+void MyMesh::rjSleepDone(PollRep* r, const RemoteJob& job, int result, const char* text) {
+  char msg[CHAN_MSG_MAX + 1];
+  uint32_t nowb = cmdbotNow();
+  uint32_t rtc = getRTCClock()->getCurrentTime();
+  bool to_sleep = job.deliver == RD_SLEEP;
+  if (job.deliver == RD_AUTOWAKE) r->wake_busy = 0;
+  if (result == RJ_OK) {
+    char lo[24];
+    rcNorm(text, lo, sizeof(lo));
+    bool is_off = strcmp(lo, "off") == 0 || strncmp(lo, "off ", 4) == 0;   // (whole words: "error: bad option" is not an "on")
+    bool is_on = strcmp(lo, "on") == 0 || strncmp(lo, "on ", 3) == 0;
+    if (job.step == 0 && !is_off && !is_on) {   // the first reply was not an OK: say what the repeater said
+      snprintf(msg, sizeof(msg), "%s: %s", r->name, text[0] ? text : "no OK");
+      if (job.who) cvFailed(job.who, false, nowb);
+      chanEnqueueSoon(msg);
+      return;
+    }
+    if (to_sleep ? is_off : is_on) {
+      if (job.who) cvDone(job.who, nowb);
+      r->facts.repeat = is_on ? 1 : 0;
+      r->facts.t_rep = nowb;
+      if (to_sleep) {
+        r->asleep = 1;
+        r->wake_tries = 0;
+        r->wake_busy = 0;
+        r->wake_next_ms = 0;
+        r->wake_who = job.who;
+        r->wake_rtc = (job.minutes && rtc >= CLOCK_VALID_AFTER) ? rtc + job.minutes * 60UL : 0;
+        const char* via = pollRouteVia(r);
+        if (job.minutes && r->wake_rtc) {
+          uint32_t local = r->wake_rtc + BRISBANE_UTC_OFFSET_SECS;
+          snprintf(msg, sizeof(msg), "%s is asleep until %02u:%02u%s%s", r->name, (unsigned)((local % 86400UL) / 3600), (unsigned)((local % 3600) / 60),
+                   via ? ". Note: the route to " : "", via ? via : "");
+        } else {
+          snprintf(msg, sizeof(msg), "%s is asleep until you wake it (!wake %s)%s%s", r->name, r->name, via ? ". Note: the route to " : "", via ? via : "");
+        }
+        if (via && strlen(msg) + 24 < sizeof(msg)) strcat(msg, " goes through it");
+      } else {
+        r->asleep = 0;
+        r->wake_rtc = 0;
+        r->wake_tries = 0;
+        snprintf(msg, sizeof(msg), job.deliver == RD_AUTOWAKE ? "%s woke up" : "%s is awake", r->name);
+      }
+      chanEnqueueSoon(msg);
+      return;
+    }
+    // the read-back says it did not change
+    snprintf(msg, sizeof(msg), "%s: repeat is %s, not %s", r->name, is_on ? "on" : "off", to_sleep ? "off" : "on");
+    result = RJ_SENT_NOREPLY;   // handled like a failure below (without a second message)
+    if (job.who) cvFailed(job.who, false, nowb);
+    chanEnqueueSoon(msg);
+    if (job.deliver == RD_AUTOWAKE) { r->wake_tries++; r->wake_next_ms = futureMillis(600000UL); }
+    return;
+  }
+  // failures
+  if (job.deliver == RD_AUTOWAKE) {
+    r->wake_tries++;
+    if (r->wake_tries == 1) {
+      snprintf(msg, sizeof(msg), "%s didn't wake, trying again every 10 minutes", r->name);
+      chanEnqueueSoon(msg);
+    }
+    if (r->wake_tries >= 10) {   // 10 tries made: ask (a 'yes' makes another 10)
+      r->wake_next_ms = 0;
+      snprintf(msg, sizeof(msg), "%s didn't wake after %d tries. Try again?", r->name, (int)r->wake_tries);
+      chanEnqueueSoon(msg);
+      if (job.who) {
+        CvMem* m = cvPerson(job.who, nowb, true);
+        memset(&m->last, 0, sizeof(m->last));
+        m->last.kind = CV_WAKE;
+        m->last.nrep = 1;
+        m->last.rep[0] = (int16_t)(r - poll_reps);
+        m->state = CVS_FAILED;
+        m->state_at = nowb;
+      }
+    } else {
+      r->wake_next_ms = futureMillis(600000UL);   // 10 minutes
+      if (r->wake_next_ms == 0) r->wake_next_ms = 1;
+    }
+    return;
+  }
+  const char* why = result == RJ_NOREPLY ? "no reply" : result == RJ_SENT_NOREPLY ? "sent, no reply, it may have worked" : result == RJ_NOT_ADMIN ? "the stored password is only a guest one" : "needs the admin password";
+  const char* sl = result == RJ_NOREPLY ? pollRouteSleeper(r) : NULL;
+  snprintf(msg, sizeof(msg), "%s: %s%s%s.%s", r->name, why, sl ? ", route goes through sleeping " : "", sl ? sl : "",
+           (job.who && (result == RJ_NOREPLY || result == RJ_SENT_NOREPLY)) ? " Try again?" : "");
+  if (job.who && (result == RJ_NOREPLY || result == RJ_SENT_NOREPLY)) cvFailed(job.who, result == RJ_SENT_NOREPLY, nowb);
+  chanEnqueueSoon(msg);
+}
+
+// a repeater that was put to sleep and whose time is up: queue its wake (every 10 minutes after a failure, up to 10 times)
+void MyMesh::wakeService(uint32_t rtc) {
+  if (poll_reps == NULL || sleeping || rtc < CLOCK_VALID_AFTER) return;
+  for (int i = 0; i < POLL_MAX_REPS; i++) {
+    PollRep* r = &poll_reps[i];
+    if (!r->used || !r->asleep || r->wake_busy || r->wake_rtc == 0 || rtc < r->wake_rtc) continue;
+    if (r->wake_tries >= 10) continue;   // gave up and asked
+    if (r->wake_next_ms != 0 && !millisHasNowPassed(r->wake_next_ms)) continue;
+    if (rjEnqueue(i, PJ_CLI, RD_AUTOWAKE, 0, r->wake_who, "set repeat on", 0, NULL, 0)) r->wake_busy = 1;
+  }
+}
+
+// ---- names the conversation bot knows: the added repeaters (index = their slot, so an index never moves) and then the ledger ----
+static_assert(POLL_MAX_REPS + CB_MAX <= CV_NAMES_MAX, "the conversation bot's name table is too small");
+static char cv_nb[POLL_MAX_REPS + CB_MAX][CB_NAME_MAX + 1];
+static const char* cv_np[POLL_MAX_REPS + CB_MAX];
+static uint8_t cv_nf[POLL_MAX_REPS + CB_MAX];
+
+int MyMesh::convBuildNames() {
+  for (int i = 0; i < POLL_MAX_REPS; i++) {
+    cv_nb[i][0] = 0;
+    cv_nf[i] = 0;
+    if (poll_reps != NULL && poll_reps[i].used) {
+      snprintf(cv_nb[i], sizeof(cv_nb[i]), "%.31s", poll_reps[i].name);
+      pollTrimName(cv_nb[i]);
+      cv_nf[i] = CVF_ADDED;
+    }
+    cv_np[i] = cv_nb[i];
+  }
+  for (int j = 0; j < CB_MAX; j++) {
+    int k = POLL_MAX_REPS + j;
+    cv_nb[k][0] = 0;
+    cv_nf[k] = 0;
+    if (g_cb[j].name[0] != 0) {
+      snprintf(cv_nb[k], sizeof(cv_nb[k]), "%.31s", g_cb[j].name);
+      pollTrimName(cv_nb[k]);
+      cv_nf[k] = CVF_TRAIL;
+    }
+    cv_np[k] = cv_nb[k];
+  }
+  return POLL_MAX_REPS + CB_MAX;
+}
+
+static void convAge(char* out, size_t n, uint32_t nowb, uint32_t t) {   // " (40m ago)" for a value learned at t (seconds since boot)
+  out[0] = 0;
+  if (t == 0 || nowb < t) return;
+  uint32_t d = nowb - t;
+  if (d < 90) return;   // just now
+  char a[16];
+  if (d >= 86400) snprintf(a, sizeof(a), "%ud", (unsigned)(d / 86400));
+  else if (d >= 3600) snprintf(a, sizeof(a), "%uh", (unsigned)(d / 3600));
+  else snprintf(a, sizeof(a), "%um", (unsigned)(d / 60));
+  snprintf(out, n, " (%s ago)", a);
+}
+
+// What is known about an added repeater for a topic. fresh = it has just been fetched (no age shown). False = nothing known.
+bool MyMesh::convSavedAdded(PollRep* r, int topic, bool fresh, char* out, int cap) {
+  uint32_t nowb = cmdbotNow();
+  uint32_t rtc = getRTCClock()->getCurrentTime();
+  const PollFacts* f = &r->facts;
+  char age[20], v[24];
+  age[0] = 0;
+  switch (topic) {
+    case CT_BATT:
+      if (f->t_batt == 0) return false;
+      rcFmtVolts(v, sizeof(v), f->batt_mv);
+      if (!fresh) convAge(age, sizeof(age), nowb, f->t_batt);
+      snprintf(out, (size_t)cap, "%s battery %s%s", r->name, v, age);
+      return true;
+    case CT_TEMP:
+      if (f->t_temp == 0 || f->temp10 == POLL_NO_TEMP) return false;
+      if (!fresh) convAge(age, sizeof(age), nowb, f->t_temp);
+      snprintf(out, (size_t)cap, "%s temperature %d.%dC%s", r->name, f->temp10 / 10, abs(f->temp10 % 10), age);
+      return true;
+    case CT_TX:
+      if (f->t_tx == 0) return false;
+      if (!fresh) convAge(age, sizeof(age), nowb, f->t_tx);
+      snprintf(out, (size_t)cap, "%s TX power %d dBm%s", r->name, (int)f->tx, age);
+      return true;
+    case CT_UP: {
+      if (f->t_up == 0) return false;
+      char up[16];
+      rcFmtUptime(up, sizeof(up), f->up_s + (nowb - f->t_up));
+      snprintf(out, (size_t)cap, "%s has been up %s", r->name, up);
+      return true;
+    }
+    case CT_VER:
+      if (f->t_ver == 0) return false;
+      if (!fresh) convAge(age, sizeof(age), nowb, f->t_ver);
+      snprintf(out, (size_t)cap, "%s firmware %s%s", r->name, f->ver, age);
+      return true;
+    case CT_NAME:
+      if (f->t_name == 0) return false;
+      snprintf(out, (size_t)cap, "%s is called %s", r->name, f->name);
+      return true;
+    case CT_RADIO:
+      if (f->t_radio == 0) return false;
+      snprintf(out, (size_t)cap, "%s radio %s (freq, bw, sf, cr)", r->name, f->radio);
+      return true;
+    case CT_NOISE:
+      if (f->t_stat == 0) return false;
+      if (!fresh) convAge(age, sizeof(age), nowb, f->t_stat);
+      snprintf(out, (size_t)cap, "%s noise floor %d dBm%s", r->name, (int)f->noise, age);
+      return true;
+    case CT_SLEEPST:
+      if (r->asleep) {
+        if (r->wake_rtc && rtc >= CLOCK_VALID_AFTER) {
+          uint32_t local = r->wake_rtc + BRISBANE_UTC_OFFSET_SECS;
+          snprintf(out, (size_t)cap, "%s is asleep (repeat off), wakes at %02u:%02u", r->name, (unsigned)((local % 86400UL) / 3600), (unsigned)((local % 3600) / 60));
+        } else {
+          snprintf(out, (size_t)cap, "%s is asleep (repeat off) until you wake it", r->name);
+        }
+        return true;
+      }
+      if (f->t_rep == 0 || f->repeat < 0) return false;
+      if (!fresh) convAge(age, sizeof(age), nowb, f->t_rep);
+      snprintf(out, (size_t)cap, "%s is %s%s", r->name, f->repeat ? "awake (repeat on)" : "not repeating (repeat off)", age);
+      return true;
+    case CT_HEARD: {
+      char a[12];
+      pollAgeStr(a, sizeof(a), rtc, r->last_adv, CLOCK_VALID_AFTER);
+      char b[12];
+      pollAgeStr(b, sizeof(b), rtc, r->last_ok, CLOCK_VALID_AFTER);
+      if (!a[0] && !b[0]) return false;
+      snprintf(out, (size_t)cap, "%s: advert heard %s%s, last poll %s%s", r->name, a[0] ? a : "never", a[0] ? " ago" : "", b[0] ? b : "never", b[0] ? " ago" : "");
+      return true;
+    }
+    case CT_HOPS:
+      if (r->hops == 0xFF) return false;
+      snprintf(out, (size_t)cap, "%s is %u hop%s away%s", r->name, (unsigned)r->hops, r->hops == 1 ? "" : "s", r->out_len == POLL_OUT_UNKNOWN ? " (no route stored)" : "");
+      return true;
+    case CT_STATUS: {
+      if (f->t_batt == 0 && f->t_up == 0 && !r->asleep) return false;
+      char b2[100];
+      b2[0] = 0;
+      if (f->t_batt) { rcFmtVolts(v, sizeof(v), f->batt_mv); snprintf(b2, sizeof(b2), "%s", v); }
+      if (f->t_up) {
+        char up[16];
+        rcFmtUptime(up, sizeof(up), f->up_s + (nowb - f->t_up));
+        size_t l = strlen(b2);
+        snprintf(b2 + l, sizeof(b2) - l, "%sup %s", l ? ", " : "", up);
+      }
+      if (f->t_temp && f->temp10 != POLL_NO_TEMP) {
+        size_t l = strlen(b2);
+        snprintf(b2 + l, sizeof(b2) - l, "%s%d.%dC", l ? ", " : "", f->temp10 / 10, abs(f->temp10 % 10));
+      }
+      if (f->t_stat) {
+        size_t l = strlen(b2);
+        snprintf(b2 + l, sizeof(b2) - l, "%snoise %d dBm", l ? ", " : "", (int)f->noise);
+      }
+      if (r->asleep) {
+        size_t l = strlen(b2);
+        snprintf(b2 + l, sizeof(b2) - l, "%sasleep", l ? ", " : "");
+      }
+      uint32_t t = f->t_batt ? f->t_batt : f->t_up;
+      if (!fresh) convAge(age, sizeof(age), nowb, t);
+      snprintf(out, (size_t)cap, "%s: %s%s", r->name, b2, age);
+      return true;
+    }
+    default: return false;
+  }
+}
+
+// the same for a trailbot repeater, from the command channel ledger
+bool MyMesh::convSavedTrail(const char* name, int topic, char* out, int cap) {
+  CbRep* c = cbFind(name);
+  if (c == NULL) return false;
+  uint32_t nowb = cmdbotNow();
+  char age[20], v[24];
+  switch (topic) {
+    case CT_BATT:
+      if (!(c->flags & CBF_BATT)) return false;
+      rcFmtVolts(v, sizeof(v), c->mv);
+      convAge(age, sizeof(age), nowb, c->t_batt);
+      snprintf(out, (size_t)cap, "%s battery %s%s%s", name, (c->flags & CBF_APPROX) ? "~" : "", v, age);
+      return true;
+    case CT_TEMP:
+      if (!(c->flags & CBF_TEMP)) return false;
+      convAge(age, sizeof(age), nowb, c->t_temp);
+      snprintf(out, (size_t)cap, "%s temperature %d.%dC%s", name, c->temp10 / 10, abs(c->temp10 % 10), age);
+      return true;
+    case CT_TX:
+      if (!(c->flags & CBF_TX)) return false;
+      convAge(age, sizeof(age), nowb, c->t_tx);
+      snprintf(out, (size_t)cap, "%s TX power %d dBm%s", name, (int)c->tx, age);
+      return true;
+    case CT_NEIGH:
+      if (!(c->flags & CBF_NEIGH)) return false;
+      convAge(age, sizeof(age), nowb, c->t_neigh);
+      snprintf(out, (size_t)cap, "%s has %u neighbour%s%s", name, (unsigned)c->neigh, c->neigh == 1 ? "" : "s", age);
+      return true;
+    case CT_SLEEPST: {
+      uint32_t wi, since;
+      int st = cbSleepState(c, nowb, &wi, &since);
+      if (st == 0) return false;
+      if (st == 1) snprintf(out, (size_t)cap, "%s is awake", name);
+      else snprintf(out, (size_t)cap, "%s is asleep, wakes in %um", name, (unsigned)(wi / 60));
+      return true;
+    }
+    case CT_STATUS: {
+      char b2[110];
+      b2[0] = 0;
+      if (c->flags & CBF_BATT) { rcFmtVolts(v, sizeof(v), c->mv); snprintf(b2, sizeof(b2), "%s%s", (c->flags & CBF_APPROX) ? "~" : "", v); }
+      if (c->flags & CBF_TEMP) { size_t l = strlen(b2); snprintf(b2 + l, sizeof(b2) - l, "%s%d.%dC", l ? ", " : "", c->temp10 / 10, abs(c->temp10 % 10)); }
+      if (c->flags & CBF_NEIGH) { size_t l = strlen(b2); snprintf(b2 + l, sizeof(b2) - l, "%s%u neighbours", l ? ", " : "", (unsigned)c->neigh); }
+      uint32_t wi, since;
+      if (cbSleepState(c, nowb, &wi, &since) == 2) { size_t l = strlen(b2); snprintf(b2 + l, sizeof(b2) - l, "%sasleep, wakes in %um", l ? ", " : "", (unsigned)(wi / 60)); }
+      if (b2[0] == 0) return false;
+      convAge(age, sizeof(age), nowb, c->t_batt ? c->t_batt : c->heard);
+      snprintf(out, (size_t)cap, "%s: %s%s", name, b2, age);
+      return true;
+    }
+    default: return false;
+  }
+}
+
+// ask a trailbot repeater on the command channel: <status Name>. For the values the ledger learns (battery, temperature, TX power,
+// neighbours) the bot waits for the ledger to change and answers from it; for other things the repeater's own answer is in the
+// channel anyway.
+void MyMesh::trailAsk(uint16_t who, int topic, const char* name, const uint8_t* id, int idlen) {
+  if (!chan_key_set) { chanEnqueueSoon("No command channel key set"); return; }
+  const char* cmd = NULL;
+  char idc[24];
+  bool watch = false;
+  switch (topic) {
+    case CT_BATT: case CT_TEMP: case CT_STATUS: case CT_SLEEPST: cmd = "status"; watch = true; break;
+    case CT_TX: cmd = "get tx"; watch = true; break;
+    case CT_NEIGH: cmd = "neighbors summary"; watch = true; break;
+    case CT_VER: cmd = "ver"; break;
+    case CT_CLOCK: cmd = "clock"; break;
+    case CT_UP: cmd = "stats-core"; break;
+    case CT_NOISE: cmd = "stats-radio"; break;
+    case CT_PKTS: cmd = "stats-packets"; break;
+    case CT_SNR:
+      if (idlen > 0) {
+        int n = snprintf(idc, sizeof(idc), "snr ");
+        for (int i = 0; i < idlen && n < 20; i++) n += snprintf(idc + n, sizeof(idc) - (size_t)n, "%02X", id[i]);
+        cmd = idc;
+      }
+      break;
+    default: break;
+  }
+  char msg[CHAN_MSG_MAX + 1];
+  if (cmd == NULL) {
+    snprintf(msg, sizeof(msg), "%s is a trailbot repeater: I can ask it about battery, temperature, TX power, neighbours, version, uptime, clock, snr. Add it with !add <key> <password> for more", name);
+    chanEnqueueSoon(msg);
+    return;
+  }
+  if (tfetch.on) { chanEnqueueSoon("Still waiting for another repeater, try again in a moment"); return; }
+  if (!clockCmdOk()) return;   // (it tells the channel why)
+  snprintf(msg, sizeof(msg), "<%s %s>", cmd, name);
+  if (strcmp(cmd, "get tx") == 0) cbCommand(&msg[1], cmdbotNow());   // the bot cannot hear its own post: it opens the TX power window itself
+  chanEnqueueSoon(msg);
+  CbRep* c = cbFind(name);
+  if (watch) {
+    memset(&tfetch, 0, sizeof(tfetch));
+    tfetch.on = 1;
+    tfetch.who = who;
+    tfetch.topic = (uint8_t)topic;
+    snprintf(tfetch.name, sizeof(tfetch.name), "%s", name);
+    tfetch.before = c ? (topic == CT_TX ? c->t_tx : topic == CT_NEIGH ? c->t_neigh : topic == CT_TEMP ? c->t_temp : c->t_batt) : 0;
+    tfetch.deadline_ms = futureMillis(40000UL);
+  } else {
+    snprintf(msg, sizeof(msg), "Asked %s (%s): its answer will appear here", name, cmd);
+    chanEnqueueSoon(msg);
+  }
+}
+
+// The live command for a topic. kind = PJ_CLI (needs admin) / PJ_STATUS / PJ_TELEM. Returns false when only an admin login can do it.
+static bool convLiveCmd(int topic, const CvIntent& in, bool admin, uint8_t* kind, const char** cli) {
+  *kind = PJ_CLI;
+  *cli = "";
+  switch (topic) {
+    case CT_BATT: case CT_UP: case CT_STATUS:
+      if (admin) { *cli = "stats-core"; return true; }
+      *kind = PJ_STATUS;
+      return true;
+    case CT_NOISE:
+      if (admin) { *cli = "stats-radio"; return true; }
+      *kind = PJ_STATUS;
+      return true;
+    case CT_TEMP: *kind = PJ_TELEM; return true;
+    case CT_TX: *cli = "get tx"; return admin;
+    case CT_VER: *cli = "ver"; return admin;
+    case CT_CLOCK: *cli = "clock"; return admin;
+    case CT_PKTS: *cli = "stats-packets"; return admin;
+    case CT_BOARD: *cli = "board"; return admin;
+    case CT_SLEEPST: *cli = "get repeat"; return admin;
+    case CT_NAME: *cli = "get name"; return admin;
+    case CT_RADIO: *cli = "get radio"; return admin;
+    case CT_LOC: *cli = "get lat"; return admin;
+    case CT_GET: *cli = in.cli; return admin;
+    default: return false;
+  }
+}
+
+void MyMesh::convAskFailed(uint16_t who, const char* name, bool no_reply, bool allow_retry) {
+  (void)name;
+  if (who && allow_retry) cvFailed(who, no_reply, cmdbotNow());
+}
+
+// one repeater, one question
+void MyMesh::convReadOne(uint16_t who, const CvIntent& in, int idx) {
+  char out[CHAN_MSG_MAX + 1];
+  int topic = in.topic;
+  if (idx >= POLL_MAX_REPS) {   // a trailbot repeater
+    const char* name = cv_nb[idx];
+    if (!in.live && convSavedTrail(name, topic, out, sizeof(out))) { chanEnqueueSoon(out); return; }
+    trailAsk(who, topic, name, in.id, in.idlen);
+    return;
+  }
+  if (poll_reps == NULL || idx < 0 || !poll_reps[idx].used) return;
+  int slot = idx;
+  PollRep* r = &poll_reps[slot];
+  uint32_t now = getRTCClock()->getCurrentTime();
+  int prefix = (int)strlen(_prefs.node_name) + 2;
+  if (prefix > 39) prefix = 39;
+  // the neighbour list and snr come from the poll
+  if (topic == CT_NEIGH || (topic == CT_SNR && in.idlen > 0)) {
+    if (!in.live && r->ok) {
+      char age[12];
+      pollAgeStr(age, sizeof(age), now, r->last_ok, CLOCK_VALID_AFTER);
+      if (topic == CT_NEIGH) {
+        char sum[CHAN_MSG_MAX];
+        pollSummaryText(r, sum, sizeof(sum), CHAN_MSG_MAX - prefix - (int)strlen(r->name) - 24);
+        snprintf(out, sizeof(out), "%s: %s%s%s%s", r->name, sum, age[0] ? " (polled " : "", age, age[0] ? " ago)" : "");
+      } else {
+        char txt[100];
+        pollSnrText(r, in.id, in.idlen, now, CLOCK_VALID_AFTER, txt, sizeof(txt));
+        snprintf(out, sizeof(out), "%s: %s", r->name, txt);
+      }
+      chanEnqueueSoon(out);
+      return;
+    }
+    // live (or never polled): a poll, answered when it ends. A guest login is enough.
+    if (r->has_pw && r->asleep == 0) { /* the poll uses the stored password too */ }
+    poll_ask_who = who;
+    poll_ask_slot = (int8_t)slot;
+    poll_ask_topic = (uint8_t)topic;
+    poll_ask_idlen = in.idlen;
+    memcpy(poll_ask_id, in.id, 3);
+    if (!pollQueueNow(slot)) {
+      snprintf(out, sizeof(out), "%s: already polling", r->name);
+      chanEnqueueSoon(out);
+      poll_ask_slot = -1;
+    }
+    return;
+  }
+  if (topic == CT_SNR) topic = CT_STATUS;
+  // saved data first, unless the person wants it fresh
+  if (!in.live && topic != CT_GET && topic != CT_LOC && convSavedAdded(r, topic, false, out, sizeof(out))) {
+    chanEnqueueSoon(out);
+    return;
+  }
+  if (topic == CT_HEARD || topic == CT_HOPS) {   // nothing to fetch for these
+    snprintf(out, sizeof(out), "%s: nothing known yet", r->name);
+    chanEnqueueSoon(out);
+    return;
+  }
+  // live
+  uint8_t kind;
+  const char* cli;
+  bool admin = r->has_pw != 0;
+  if (!convLiveCmd(topic, in, admin, &kind, &cli)) {
+    snprintf(out, sizeof(out), "%s: that needs the admin password (add it with !add <key> <password>)", r->name);
+    chanEnqueueSoon(out);
+    return;
+  }
+  if (!rjEnqueue(slot, kind, RD_CONV, (uint8_t)topic, who, cli, 0, NULL, 0)) {
+    chanEnqueueSoon("Too many requests waiting, try again in a minute");
+    return;
+  }
+  if (topic == CT_LOC) rjEnqueue(slot, PJ_CLI, RD_RAW, CT_LOC, who, "get lon", 0, NULL, 0);   // the second half of a location
+}
+
+// a request the engine has made (or a confirmed change): carry it out
+void MyMesh::convExecute(uint16_t who, const CvIntent& in) {
+  switch (in.kind) {
+    case CV_SAY:
+      if (in.say[0]) chanEnqueueSoon(in.say);
+      return;
+    case CV_MORE:
+      if (in.nrep >= 1 && in.rep[0] >= 0 && in.rep[0] < POLL_MAX_REPS) rcMore(in.rep[0], who);
+      else chanEnqueueSoon("Nothing more to show");
+      return;
+    case CV_LATER:
+      convScheduleLater(who, in);
+      return;
+    case CV_READ: {
+      if (in.all) {
+        chanEnqueueSoon("I can't ask every repeater live, it would flood the network. Ask without 'now' for saved data, or name up to 3");
+        return;
+      }
+      convBuildNames();
+      for (int k = 0; k < in.nrep && k < CV_REPS; k++) convReadOne(who, in, in.rep[k]);
+      if (in.nrep >= 2 && in.compare && (in.topic == CT_BATT || in.topic == CT_TEMP)) {   // "is Tuna lower than Koala": which one
+        // (the two answers above carry the numbers; the verdict is added from the saved values)
+      }
+      return;
+    }
+    case CV_CLI: case CV_SLEEP: case CV_WAKE: {
+      if (in.nrep != 1 || in.rep[0] < 0 || in.rep[0] >= POLL_MAX_REPS || poll_reps == NULL || !poll_reps[in.rep[0]].used) {
+        chanEnqueueSoon("That repeater isn't added");
+        return;
+      }
+      int slot = in.rep[0];
+      PollRep* r = &poll_reps[slot];
+      char msg[CHAN_MSG_MAX + 1];
+      if (in.kind == CV_SLEEP || in.kind == CV_WAKE) {
+        if (!r->has_pw) {
+          snprintf(msg, sizeof(msg), "%s: that needs the admin password (add it with !add <key> <password>)", r->name);
+          chanEnqueueSoon(msg);
+          return;
+        }
+        if (in.kind == CV_WAKE) { r->wake_tries = 0; r->wake_next_ms = 0; }
+        if (!rjEnqueue(slot, PJ_CLI, in.kind == CV_SLEEP ? RD_SLEEP : RD_WAKE, 0, who, in.kind == CV_SLEEP ? "set repeat off" : "set repeat on", in.minutes, NULL, 0))
+          chanEnqueueSoon("Too many requests waiting, try again in a minute");
+        return;
+      }
+      // a CLI command: with a password it is sent as typed; as a guest only status, telemetry and neighbours work
+      if (r->has_pw) {
+        char canon[RC_CLI_MAX + 8];
+        rcCanonCli(in.cli, canon, sizeof(canon));
+        bool ok;
+        if (strcmp(canon, "telemetry") == 0) {   // not a CLI command of the standard firmware: the telemetry request
+          ok = rjEnqueue(slot, PJ_TELEM, RD_CONV, CT_TEMP, who, "", 0, NULL, 0);
+        } else {
+          if (strcmp(canon, "status") == 0 || strcmp(canon, "stats") == 0) snprintf(canon, sizeof(canon), "stats-core");
+          ok = rjEnqueue(slot, PJ_CLI, RD_RAW, 0, who, canon, 0, NULL, 0);
+        }
+        if (!ok) chanEnqueueSoon("Too many requests waiting, try again in a minute");
+        return;
+      }
+      int gk = rcGuestKind(in.cli);
+      if (gk == RCG_NONE) {
+        snprintf(msg, sizeof(msg), "%s: needs the admin password (add it with !add <key> <password>). As a guest I can do status, telemetry and neighbours", r->name);
+        chanEnqueueSoon(msg);
+        return;
+      }
+      CvIntent rd;
+      memset(&rd, 0, sizeof(rd));
+      rd.kind = CV_READ;
+      rd.nrep = 1;
+      rd.rep[0] = (int16_t)slot;
+      rd.live = 1;
+      rd.topic = gk == RCG_NEIGH ? CT_NEIGH : gk == RCG_TELEM ? CT_TEMP : CT_STATUS;
+      convBuildNames();
+      convReadOne(who, rd, slot);
+      return;
+    }
+    default: return;
+  }
+}
+
+// "try again later": held in RAM until it falls due. (Dropped, with a note, if the radio was asleep then.)
+void MyMesh::convScheduleLater(uint16_t who, const CvIntent& in) {
+  uint32_t rtc = getRTCClock()->getCurrentTime();
+  char msg[CHAN_MSG_MAX + 1];
+  if (rtc < CLOCK_VALID_AFTER) {
+    chanEnqueueSoon("My clock isn't set, so I can't ask again later");
+    return;
+  }
+  int use = -1;
+  for (int i = 0; i < 4; i++) if (later_q[i].used == 0) { use = i; break; }
+  if (use < 0) {
+    for (int i = 0; i < 4; i++) if (later_q[i].used == 2) { use = i; break; }   // a dropped one that was never told about
+  }
+  if (use < 0) use = 0;
+  later_q[use].used = 1;
+  later_q[use].who = who;
+  later_q[use].due_rtc = rtc + in.minutes * 60UL;
+  later_q[use].in = in;
+  uint32_t m = in.minutes;
+  if (m >= 120 && m % 60 == 0) snprintf(msg, sizeof(msg), "OK, I'll ask again in %u hours", (unsigned)(m / 60));
+  else if (m >= 90) snprintf(msg, sizeof(msg), "OK, I'll ask again in %uh%02um", (unsigned)(m / 60), (unsigned)(m % 60));
+  else snprintf(msg, sizeof(msg), "OK, I'll ask again in %u minutes", (unsigned)m);
+  chanEnqueueSoon(msg);
+}
+
+void MyMesh::convService() {
+  uint32_t rtc = getRTCClock()->getCurrentTime();
+  if (tfetch.on) {   // a trailbot repeater was asked: the ledger learns its answer
+    CbRep* c = cbFind(tfetch.name);
+    uint32_t t = 0;
+    if (c) t = tfetch.topic == CT_TX ? c->t_tx : tfetch.topic == CT_NEIGH ? c->t_neigh : tfetch.topic == CT_TEMP ? c->t_temp : c->t_batt;
+    char out[CHAN_MSG_MAX + 1];
+    if (c != NULL && t != 0 && t != tfetch.before && convSavedTrail(tfetch.name, tfetch.topic, out, sizeof(out))) {
+      chanEnqueueSoon(out);
+      cvDone(tfetch.who, cmdbotNow());
+      tfetch.on = 0;
+    } else if (millisHasNowPassed(tfetch.deadline_ms)) {
+      snprintf(out, sizeof(out), "%s: no reply. Try again?", tfetch.name);
+      chanEnqueueSoon(out);
+      cvFailed(tfetch.who, false, cmdbotNow());
+      tfetch.on = 0;
+    }
+  }
+  for (int i = 0; i < 4; i++) {   // retries that were asked for "later"
+    LaterReq* L = &later_q[i];
+    if (L->used != 1 || rtc < CLOCK_VALID_AFTER || rtc < L->due_rtc) continue;
+    if (rtc - L->due_rtc > 120) {   // it fell due while the radio was asleep (or never got a turn): dropped, and the person is told
+      L->used = 2;
+      continue;
+    }
+    if (chan_q_n >= CHAN_Q_MAX - 2) continue;   // room for the answer first
+    CvIntent in = L->in;
+    in.kind = in.later_kind;
+    in.live = 1;
+    in.retry = 1;
+    bool write = in.kind == CV_SLEEP || in.kind == CV_WAKE || (in.kind == CV_CLI && rcClassify(in.cli) == RC_WRITE);
+    uint16_t who = L->who;
+    L->used = 0;
+    if (write && in.noreply) {   // it was sent and may have worked: a reminder, not a second send
+      char msg[CHAN_MSG_MAX + 1];
+      convBuildNames();
+      int k = in.nrep ? in.rep[0] : -1;
+      snprintf(msg, sizeof(msg), "Reminder: %s was sent to %s with no reply. Check it with: !get <setting> %s", in.kind == CV_CLI ? in.cli : (in.kind == CV_SLEEP ? "sleep" : "wake"),
+               (k >= 0 && k < POLL_MAX_REPS + CB_MAX) ? cv_nb[k] : "it", (k >= 0 && k < POLL_MAX_REPS + CB_MAX) ? cv_nb[k] : "<name>");
+      chanEnqueueSoon(msg);
+      continue;
+    }
+    in.confirmed = 1;
+    convExecute(who, in);
+  }
+}
+
+// "!<sentence>" or "!<cli command> <name>": the raw form first (a CLI command ending in the name of an added repeater), then the
+// conversation engine. False = not for this bot (the ledger bot may know it).
+bool MyMesh::convHear(const char* body, uint16_t who, bool raw_form) {
+  (void)raw_form;
+  int nn = convBuildNames();
+  uint32_t nowb = cmdbotNow();
+  uint32_t rtc = getRTCClock()->getCurrentTime();
+  int mod = rtc < CLOCK_VALID_AFTER ? -1 : (int)(((rtc + BRISBANE_UTC_OFFSET_SECS) % 86400UL) / 60);
+  for (int i = 0; i < 4; i++) {   // a retry that was dropped because the radio was asleep: say so before anything else
+    if (later_q[i].used == 2 && later_q[i].who == who) {
+      char msg[CHAN_MSG_MAX + 1];
+      int k = later_q[i].in.nrep ? later_q[i].in.rep[0] : -1;
+      snprintf(msg, sizeof(msg), "I dropped the retry for %s because I was asleep", (k >= 0 && k < nn && cv_nb[k][0]) ? cv_nb[k] : "that repeater");
+      chanEnqueueSoon(msg);
+      later_q[i].used = 0;
+    }
+  }
+  CvIntent out;
+  if (rcIsCliWord(body)) {
+    char cmd[RC_CLI_MAX + 1], tgt[44];
+    int k = rcSplitTarget(body, rcTargetThunk, this, cmd, sizeof(cmd), tgt, sizeof(tgt));
+    if (k > 0 && rcIsCliWord(cmd)) {
+      int slot = pollFindTarget(tgt);
+      if (slot >= 0) {
+        char canon[RC_CLI_MAX + 8], low[RC_CLI_MAX + 8];
+        rcCanonCli(cmd, canon, sizeof(canon));
+        rcNorm(canon, low, sizeof(low));
+        CvIntent in;
+        memset(&in, 0, sizeof(in));
+        in.nrep = 1;
+        in.rep[0] = (int16_t)slot;
+        in.live = 1;
+        if (strcmp(low, "set repeat off") == 0) in.kind = CV_SLEEP;       // the same as a sleep with no end time
+        else if (strcmp(low, "set repeat on") == 0) in.kind = CV_WAKE;
+        else { in.kind = CV_CLI; snprintf(in.cli, sizeof(in.cli), "%s", canon); }
+        cvInject(who, &in, cv_np, cv_nf, nn, nowb, &out);   // a change asks for "yes" first, a read runs at once
+        convExecute(who, out);
+        return true;
+      }
+    }
+  }
+  if (cvHear(who, body, cv_np, cv_nf, nn, nowb, mod, &out)) {
+    if (out.kind == CV_READ && out.all && out.nrep == 0 && !out.live) return false;   // saved data for everyone: the ledger bot answers
+    convExecute(who, out);
+    return true;
+  }
+  return false;
+}
+
+// ---------------------- the clock guard (ClockGuard.h, DriftClock.h) ----------------------
+// The bot stamps the <...> commands it relays with its clock, and the repeaters copy a clock that is more than 5 minutes ahead and
+// ignore commands that are not newer than the last one they took. So: (1) any '!' or <...> message YOU send on the command channel
+// corrects the bot's clock (to its stamp + 1 s: never ahead), small errors at once, a big step back after a second message agrees;
+// (2) the drift (how fast the clock runs) is learned from your messages 6+ hours apart and taken
+// off in software; (3) relays are only sent when the clock was checked in the last 6 h (24 h once the drift is known) and is past
+// the stamp of the last command sent.
+
+static void clockAgeText(char* out, size_t n, uint32_t s) {   // 40s, 5m, 3h, 2d
+  if (s < 120) snprintf(out, n, "%us", (unsigned)s);
+  else if (s < 7200) snprintf(out, n, "%um", (unsigned)(s / 60));
+  else if (s < 172800UL) snprintf(out, n, "%uh", (unsigned)(s / 3600));
+  else snprintf(out, n, "%ud", (unsigned)(s / 86400UL));
+}
+
+void MyMesh::clockSaveLoad(bool save) {
+  if (_fs == NULL) return;
+  if (save) {
+    char b[32];
+    snprintf(b, sizeof(b), "%ld\n%d\n", (long)(drift ? drift->ppm() : 0), (int)clk.have_est);
+#if defined(NRF52_PLATFORM) || defined(STM32_PLATFORM)
+    _fs->remove(CLOCK_FILE);
+    File f = _fs->open(CLOCK_FILE, FILE_O_WRITE);
+#elif defined(RP2040_PLATFORM)
+    File f = _fs->open(CLOCK_FILE, "w");
+#else
+    File f = _fs->open(CLOCK_FILE, "w", true);
+#endif
+    if (f) {
+      f.write((const uint8_t*)b, strlen(b));
+      f.close();
+    }
+    return;
+  }
+  if (!_fs->exists(CLOCK_FILE)) return;
+#if defined(RP2040_PLATFORM)
+  File f = _fs->open(CLOCK_FILE, "r");
+#else
+  File f = _fs->open(CLOCK_FILE);
+#endif
+  if (!f) return;
+  char b[32];
+  int n = f.read((uint8_t*)b, sizeof(b) - 1);
+  f.close();
+  if (n <= 0) return;
+  b[n] = 0;
+  long ppm = atol(b);
+  const char* nl = strchr(b, '\n');
+  if (ppm > CLK_MAX_PPM || ppm < -CLK_MAX_PPM) return;
+  if (drift != NULL) drift->setPpm((int32_t)ppm);
+  clk.have_est = (nl != NULL && atoi(nl + 1) != 0) ? 1 : 0;
+}
+
+// May a <...> command be posted now? The clock must have been checked recently and be past the stamp of the last command posted.
+// Every place that posts one (the relay, a live request to a trailbot repeater, '!sleep cycle off') asks. If not: one note an hour.
+bool MyMesh::clockCmdOk() {
+  uint32_t now = getRTCClock()->getCurrentTime();
+  if (now < CLOCK_VALID_AFTER) return false;   // (the callers say their own thing about an unset clock)
+  uint32_t age;
+  if (!clkRelayOk(&clk, now, &age)) { clockGuardNote(false, age); return false; }
+  if (now <= last_cmd_post_ts) { clockGuardNote(true, 0); return false; }
+  return true;
+}
+
+// an unusable clock holds the relay back: one note an hour on the command channel
+void MyMesh::clockGuardNote(bool catching_up, uint32_t age) {
+  if (!millisHasNowPassed(clk_note_ms)) return;
+  clk_note_ms = futureMillis(3600000UL);
+  if (clk_note_ms == 0) clk_note_ms = 1;
+  char msg[CHAN_MSG_MAX + 1];
+  if (catching_up) {
+    snprintf(msg, sizeof(msg), "Relay waits: my clock was just corrected and is catching up. Try again in a minute");
+  } else if (age == 0) {
+    snprintf(msg, sizeof(msg), "Relay held: my clock hasn't been checked since boot. Send any ! message to check it");
+  } else {
+    char a[12];
+    clockAgeText(a, sizeof(a), age);
+    snprintf(msg, sizeof(msg), "Relay held: my clock wasn't checked for %s. Send any ! message to check it", a);
+  }
+  chanEnqueueSoon(msg);
+}
+
+// carry out what clkConsider decided
+void MyMesh::clockApply(int r, uint32_t set_to, int32_t dp, uint32_t now, int32_t err) {
+  char msg[CHAN_MSG_MAX + 1];
+  if (r == CLK_STEP) {
+    bool was_unset = now < CLOCK_VALID_AFTER;
+    getRTCClock()->setCurrentTime(set_to);   // (DriftClock: the correction starts again from here)
+    if (was_unset) {
+      chanClockNotice(0, true, false);
+    } else {
+      char a[12];
+      clockAgeText(a, sizeof(a), (uint32_t)abs(err));
+      snprintf(msg, sizeof(msg), "Clock was %s %s, corrected", a, err > 0 ? "ahead" : "behind");
+      chanEnqueueSoon(msg);
+    }
+  }
+  if (dp != 0 && drift != NULL) {
+    drift->addPpm(dp);
+    clockSaveLoad(true);
+    snprintf(msg, sizeof(msg), "Clock drift learned: %+ld ppm (%+ld)", (long)drift->ppm(), (long)dp);
+    chanEnqueueSoon(msg);
+  }
+}
+
+// Every message on the command channel, before anything else reads it. Only YOUR '!' and <...> messages count: not the bot's own,
+// not a repeater's (its clock is no reference), not a replay, not from before 1 Jan 2026.
+void MyMesh::clockFix(const char* text, uint32_t ts) {
+  if (drift == NULL) return;
+  const char* body = strstr(text, ": ");
+  if (body == NULL) return;
+  int nl = (int)(body - text);
+  body += 2;
+  while (*body == ' ') body++;
+  int n = (int)strlen(body);
+  while (n > 0 && body[n - 1] == ' ') n--;
+  bool bang = n >= 2 && body[0] == '!';
+  bool cmd = n >= 5 && body[0] == '<' && body[n - 1] == '>';
+  if (!bang && !cmd) return;
+  if (nl == (int)strlen(_prefs.node_name) && strncmp(text, _prefs.node_name, (size_t)nl) == 0) return;   // our own post
+  char nm[CB_NAME_MAX + 1];
+  int k = nl < CB_NAME_MAX ? nl : CB_NAME_MAX;
+  memcpy(nm, text, (size_t)k);
+  nm[k] = 0;
+  if (cbFind(nm) != NULL) return;   // a trailbot repeater's post
+  if (ts <= last_clk_ts || ts < CLOCK_VALID_AFTER) return;
+  uint32_t now = getRTCClock()->getCurrentTime();
+  bool unset = now < CLOCK_VALID_AFTER;
+  if (cmd && (unset || ts > now + CLOCK_SYNC_MARGIN_S)) return;   // a big step forward on a <...> message is item 44's (it tells the channel, then records the check)
+  last_clk_ts = ts;
+  uint32_t set_to;
+  int32_t dp, err;
+  int r = clkConsider(&clk, now, ts + CLK_MSG_DELAY_S, false, &set_to, &dp, &err);
+  clockApply(r, set_to, dp, now, err);
+}
+
+// "!clock" (status), "!clock drift <ppm>" (positive = the clock runs fast), "!clock drift 0", "!clock reset"
+bool MyMesh::clockCommand(const char* args) {
+  while (*args == ' ') args++;
+  char msg[CHAN_MSG_MAX + 1];
+  if (drift == NULL) { chanEnqueueSoon("Clock correction isn't built into this firmware"); return true; }
+  if (strncmp(args, "reset", 5) == 0) {
+    drift->setPpm(0);
+    clk.init();
+    clockSaveLoad(true);
+    chanEnqueueSoon("Clock correction cleared. Send any ! message to check the clock");
+    return true;
+  }
+  if (strncmp(args, "drift", 5) == 0) {
+    const char* p = args + 5;
+    while (*p == ' ') p++;
+    if (*p == 0 || !((*p >= '0' && *p <= '9') || *p == '-' || *p == '+')) {
+      chanEnqueueSoon("Err - clock drift <ppm>, positive if the clock runs fast (10000 ppm = 14 min a day)");
+      return true;
+    }
+    long v = atol(p);
+    if (v > CLK_MAX_PPM || v < -CLK_MAX_PPM) {
+      chanEnqueueSoon("Err - drift is at most 50000 ppm either way");
+      return true;
+    }
+    drift->setPpm((int32_t)v);
+    clk.have_est = 1;
+    clockSaveLoad(true);
+    snprintf(msg, sizeof(msg), "Clock drift set to %+ld ppm", v);
+    chanEnqueueSoon(msg);
+    return true;
+  }
+  uint32_t now = getRTCClock()->getCurrentTime();
+  char t1[48], t2[CHAN_MSG_MAX];
+  if (now < CLOCK_VALID_AFTER) {
+    snprintf(t1, sizeof(t1), "Clock not set");
+  } else {
+    uint32_t lt = now + BRISBANE_UTC_OFFSET_SECS;
+    snprintf(t1, sizeof(t1), "Clock %02u:%02u", (unsigned)((lt % 86400UL) / 3600), (unsigned)((lt % 3600) / 60));
+  }
+  uint32_t age;
+  bool ok = clkRelayOk(&clk, now, &age);
+  char a[12], rem[12];
+  clockAgeText(a, sizeof(a), age);
+  uint32_t limit = clk.have_est ? CLK_GUARD_LEARNED_S : CLK_GUARD_FIRST_S;
+  clockAgeText(rem, sizeof(rem), ok && age < limit ? limit - age : 0);
+  int32_t ppm = drift->ppm();
+  char dr[40];
+  if (ppm != 0) snprintf(dr, sizeof(dr), "drift %+ld ppm", (long)ppm);
+  else snprintf(dr, sizeof(dr), "%s", clk.have_est ? "no drift" : "drift not learned yet");
+  if (clk.fix_time == 0) snprintf(t2, sizeof(t2), "%s, not checked since boot, relays held until you send any ! message", dr);
+  else snprintf(t2, sizeof(t2), "%s, checked %s ago by your message, %s", dr, a, ok ? "relays OK" : "relays held until you send any ! message");
+  if (ok) {
+    size_t l = strlen(t2);
+    snprintf(t2 + l, sizeof(t2) - l, " for %s more", rem);
+  }
+  snprintf(msg, sizeof(msg), "%s, %s", t1, t2);
+  chanEnqueueSoon(msg);
+  return true;
+}
+
+// ---------------------- WiFi and Wikipedia for the hike bot ----------------------
+// The hike bot answers from its own data first. Only a general question it has nothing for ("where is Spain?") goes to Wikipedia, and
+// only in the bot channel, only while WiFi is connected. The normal hike bot reply is held meanwhile and used when there is no
+// answer (no connection, 8 seconds up, nothing found, an unsuitable subject), so nothing is ever said about the lookup.
+static int wikiBudget(const char* node) {
+  int prefix = (int)strlen(node) + 2;
+  if (prefix > 39) prefix = 39;
+  return BOT_MSG_MAX - prefix;
+}
+
+void MyMesh::wifiSaveLoad(bool save) {
+#if defined(ESP32) && defined(WIKI_ENABLED)
+  if (_fs == NULL) return;
+  if (save) {
+    File f = _fs->open(WIFI_FILE, "w", true);
+    if (f) {
+      f.print(wifi_ssid);
+      f.print("\n");
+      f.print(wifi_pass);
+      f.print("\n");
+      f.print(wifi_on ? "on" : "off");
+      f.print("\n");
+      f.close();
+    }
+    return;
+  }
+  if (!_fs->exists(WIFI_FILE)) return;
+  File f = _fs->open(WIFI_FILE);
+  if (!f) return;
+  char buf[160];
+  int n = f.read((uint8_t*)buf, sizeof(buf) - 1);
+  f.close();
+  if (n <= 0) return;
+  buf[n] = 0;
+  char* l1 = buf;
+  char* l2 = strchr(l1, '\n');
+  if (!l2) return;
+  *l2++ = 0;
+  char* l3 = strchr(l2, '\n');
+  if (!l3) return;
+  *l3++ = 0;
+  char* e = strchr(l3, '\n');
+  if (e) *e = 0;
+  snprintf(wifi_ssid, sizeof(wifi_ssid), "%s", l1);
+  snprintf(wifi_pass, sizeof(wifi_pass), "%s", l2);
+  wifi_on = strcmp(l3, "on") == 0;
+#else
+  (void)save;
+#endif
+}
+
+// "!wifi <name> <password>" (sets the network and switches WiFi on, replacing any earlier one), "!wifi on", "!wifi off", "!wifi status"
+bool MyMesh::wifiCommand(const char* args) {
+#if defined(ESP32) && defined(WIKI_ENABLED)
+  while (*args == ' ') args++;
+  char msg[CHAN_MSG_MAX + 1];
+  if (*args == 0 || strcmp(args, "status") == 0) {
+    if (wifi_ssid[0] == 0) snprintf(msg, sizeof(msg), "WiFi: no network set. !wifi <name> <password>");
+    else snprintf(msg, sizeof(msg), "WiFi %s, network %s, %s", wifi_on ? "on" : "off", wifi_ssid, (wifi_on && wikinetConnected()) ? "connected" : "not connected");
+    chanEnqueueSoon(msg);
+    return true;
+  }
+  if (strcmp(args, "on") == 0 || strcmp(args, "off") == 0) {
+    if (wifi_ssid[0] == 0) {
+      chanEnqueueSoon("WiFi: no network set. !wifi <name> <password>");
+      return true;
+    }
+    wifi_on = strcmp(args, "on") == 0;
+    wifiSaveLoad(true);
+    chanEnqueueSoon(wifi_on ? "WiFi on" : "WiFi off");
+    return true;
+  }
+  char name[34];
+  int nl = 0;
+  while (args[nl] && args[nl] != ' ' && nl < 32) { name[nl] = args[nl]; nl++; }
+  name[nl] = 0;
+  if (args[nl] != ' ' && args[nl] != 0) {
+    chanEnqueueSoon("Err - WiFi name too long (32 characters)");
+    return true;
+  }
+  const char* pw = args + nl;
+  while (*pw == ' ') pw++;
+  char pass[66];
+  snprintf(pass, sizeof(pass), "%s", pw);
+  int pl = (int)strlen(pass);
+  while (pl > 0 && pass[pl - 1] == ' ') pass[--pl] = 0;
+  if (pl > 63) {
+    chanEnqueueSoon("Err - WiFi password too long (63 characters)");
+    return true;
+  }
+  snprintf(wifi_ssid, sizeof(wifi_ssid), "%s", name);
+  snprintf(wifi_pass, sizeof(wifi_pass), "%s", pass);
+  wifi_on = true;
+  wifiSaveLoad(true);
+  snprintf(msg, sizeof(msg), "WiFi network set to %s and switched on", name);
+  chanEnqueueSoon(msg);
+  return true;
+#else
+  (void)args;
+  chanEnqueueSoon("WiFi isn't built into this firmware");
+  return true;
+#endif
+}
+
+// post the next piece of an article: up to 2 messages, ending with (Wiki). Returns how many were queued.
+static int wikiBatch(char (*dst)[BOT_MSG_MAX + 1], const char* text, int* pos, int budget) {
+  int n = 0;
+  for (int i = 0; i < 2 && n < BOT_Q_MAX; i++) {
+    char buf[BOT_MSG_MAX + 1];
+    int l = wkTake(text, pos, budget, buf, sizeof(buf));
+    if (l == 0) break;
+    memcpy(dst[n], buf, (size_t)l + 1);
+    n++;
+  }
+  return n;
+}
+
+// a lookup is wanted: hold the normal reply (the n messages already written at bot_q + bot_q_n) and ask. False = no lookup (the
+// caller sends the normal reply as before).
+bool MyMesh::wikiStart(uint16_t who, uint8_t ch, const char* term, int fb_n) {
+#if defined(ESP32) && defined(WIKI_ENABLED)
+  if (ch != BOT_CH_BOT || !wifi_on || sleeping || wk.on || !wikinetConnected() || !millisHasNowPassed(wk_next_ms)) return false;
+  if (wkBlocked(term, "")) return false;   // an unsuitable subject: never asked
+  if (fb_n < 0) fb_n = 0;
+  if (fb_n > BOT_Q_MAX) fb_n = BOT_Q_MAX;
+  if (!wikinetStart(term)) return false;
+  memset(&wk, 0, sizeof(wk));
+  wk.on = 1;
+  wk.who = who;
+  wk.ch = ch;
+  snprintf(wk.term, sizeof(wk.term), "%s", term);
+  wk.fb_n = (uint8_t)fb_n;
+  for (int i = 0; i < fb_n; i++) memcpy(wk.fb[i], bot_q[bot_q_n + i], BOT_MSG_MAX + 1);
+  wk.deadline_ms = futureMillis(8000UL);
+  wk_next_ms = futureMillis(5000UL);   // one lookup every 5 seconds at most
+  return true;
+#else
+  (void)who; (void)ch; (void)term; (void)fb_n;
+  return false;
+#endif
+}
+
+void MyMesh::wikiService() {
+#if defined(ESP32) && defined(WIKI_ENABLED)
+  wikinetService(!sleeping, wifi_on, wifi_ssid, wifi_pass);
+  if (!wk.on) return;
+  const char* json = NULL;
+  int r = wikinetResult(&json);
+  bool timeout = millisHasNowPassed(wk.deadline_ms);
+  if (r == 0 && !timeout) return;
+  if (bot_ans_n >= BOT_ANS_MAX) { wk.on = 0; return; }   // no room to answer: dropped, like any request when the queue is full
+  int n = 0;
+  int budget = wikiBudget(_prefs.node_name);
+  if (r == 1 && json != NULL && !timeout) {
+    char title[WK_TITLE_MAX + 1];
+    static char text[WK_TEXT_MAX + 1];
+    int pr = wkParse(json, wk.term, title, sizeof(title), text, sizeof(text));
+    if (pr == WK_OK && !wkBlocked(wk.term, text) && !wkBlocked(title, "")) {
+      WkMore* m = NULL;
+      for (int i = 0; i < 4; i++) if (wk_more[i].who == wk.who) { m = &wk_more[i]; break; }
+      if (m == NULL) {
+        m = &wk_more[0];
+        for (int i = 0; i < 4; i++) {
+          if (wk_more[i].who == 0) { m = &wk_more[i]; break; }
+          if ((long)(wk_more[i].stamp - m->stamp) < 0) m = &wk_more[i];
+        }
+      }
+      m->who = wk.who;
+      m->stamp = millis();
+      m->pos = 0;
+      snprintf(m->text, sizeof(m->text), "%s", text);
+      n = wikiBatch(&bot_q[bot_q_n], m->text, &m->pos, budget);
+    } else if (pr == WK_DISAMBIG) {
+      snprintf(bot_q[bot_q_n], BOT_MSG_MAX + 1, "Several things match %.40s. Which one do you mean?", wk.term);
+      n = 1;
+    }
+  }
+  if (n == 0) {   // no answer: the normal hike bot reply
+    for (int i = 0; i < wk.fb_n; i++) memcpy(bot_q[bot_q_n + i], wk.fb[i], BOT_MSG_MAX + 1);
+    n = wk.fb_n;
+  }
+  uint16_t who = wk.who;
+  uint8_t ch = wk.ch;
+  wk.on = 0;
+  if (n <= 0) return;
+  if (bot_q_n + n > BOT_FIFO_MAX) return;
+  botCommit(ch, who, n, true);
+  bot_replies++;
+#endif
+}
+
+// '!more' in the hike channel: the next sentences of the article this person asked about
+bool MyMesh::wikiMore(uint16_t who, uint8_t ch) {
+  for (int i = 0; i < 4; i++) {
+    WkMore* m = &wk_more[i];
+    if (m->who != who) continue;
+    int n = wikiBatch(&bot_q[bot_q_n], m->text, &m->pos, wikiBudget(_prefs.node_name));
+    if (n <= 0) { m->who = 0; return false; }
+    botCommit(ch, who, n, true);
+    bot_replies++;
+    return true;
+  }
+  return false;
+}
+
+void MyMesh::cmdbotHear(const char* text, uint32_t ts) {
   {   // "!sleep cycle off Tuna": a command for the trail bot (not a question for the ledger bot): it sends <sleep cycle off Tuna> when Tuna is awake
     const char* b = strstr(text, ": ");
     if (b != NULL) {
@@ -4533,13 +6073,109 @@ void MyMesh::cmdbotHear(const char* text, uint32_t ts) {
       }
     }
   }
+  {   // "!add Tuna pw", "!remove Tuna", "!snr 2f1e all", "!repeaters all", "!stale", "!auto on", "!polled neighbours Tuna", "!poll Tuna", "!wifi ..."
+      // and the sentences and CLI commands for added repeaters: for the poll bot (a trail bot with polling on), not for the ledger bot
+    const char* b = strstr(text, ": ");
+    if (b != NULL && pollEnabled()) {
+      int nl = (int)(b - text);
+      b += 2;
+      while (*b == ' ') b++;
+      bool own = nl == (int)strlen(_prefs.node_name) && strncmp(text, _prefs.node_name, nl) == 0;
+      if (b[0] == '!' && !own && ts > last_bang_ts) {   // a replayed message is ignored
+        last_bang_ts = ts;
+        const char* c = b + 1;
+        while (*c == ' ') c++;
+        char w[12];
+        int wl = 0;
+        while (c[wl] && c[wl] != ' ' && wl < 11) { w[wl] = (char)lowerc((unsigned char)c[wl]); wl++; }
+        w[wl] = 0;
+        bool word_ok = c[wl] == ' ' || c[wl] == 0;   // (a longer word is never a command word)
+        const char* rest = c + wl;
+        while (*rest == ' ') rest++;
+        char r1[16];   // the first word of rest, lower case
+        int r1l = 0;
+        while (rest[r1l] && rest[r1l] != ' ' && r1l < 15) { r1[r1l] = (char)lowerc((unsigned char)rest[r1l]); r1l++; }
+        r1[r1l] = 0;
+        bool r1_neigh = strcmp(r1, "neighbour") == 0 || strcmp(r1, "neighbours") == 0 || strcmp(r1, "neighbor") == 0 || strcmp(r1, "neighbors") == 0;
+        char args[CHAN_MSG_MAX + 1];
+        snprintf(args, sizeof(args), "%s%s%s", w, *rest ? " " : "", rest);
+        int al = (int)strlen(args);
+        while (al > 0 && args[al - 1] == ' ') args[--al] = 0;
+        bool handled = false;
+        if (word_ok && strcmp(w, "poll") == 0) {   // "!poll Tuna": a direct poll, the only command with the word poll in it
+          const char* sub[] = {"add", "remove", "snr", "repeaters", "stale", "auto", "polled", NULL};
+          bool old_form = r1_neigh;
+          for (int i = 0; sub[i]; i++) if (strcmp(r1, sub[i]) == 0) old_form = true;
+          if (old_form) {
+            char m2[CHAN_MSG_MAX + 1];
+            snprintf(m2, sizeof(m2), "Err - no need for poll: !%s ...", r1);
+            chanEnqueueSoon(m2);
+          } else {
+            char da[CHAN_MSG_MAX + 1];
+            snprintf(da, sizeof(da), "%s", rest);
+            int dl = (int)strlen(da);
+            while (dl > 0 && da[dl - 1] == ' ') da[--dl] = 0;
+            pollChannelCommand(da);
+          }
+          handled = true;
+        } else if (word_ok && strcmp(w, "polled") == 0) {   // "!polled neighbours Tuna": the stored list
+          if (r1_neigh) {
+            const char* r2 = rest + r1l;
+            while (*r2 == ' ') r2++;
+            char na[CHAN_MSG_MAX + 1];
+            snprintf(na, sizeof(na), "neighbours %s", r2);
+            int nal = (int)strlen(na);
+            while (nal > 0 && na[nal - 1] == ' ') na[--nal] = 0;
+            pollChannelCommand(na);
+          } else {
+            chanEnqueueSoon("Err - polled neighbours <all|name|key>");
+          }
+          handled = true;
+        } else if (word_ok && (strcmp(w, "add") == 0 || strcmp(w, "remove") == 0)) {
+          if (!r1_neigh) { pollChannelCommand(args); handled = true; }   // ("remove neighbour 2f1e Tuna" is a sentence)
+        } else if (word_ok && strcmp(w, "snr") == 0) {
+          uint8_t hb[3];
+          if (r1l == 2 || r1l == 4 || r1l == 6) {
+            if (pollParseHex(r1, hb, 3) >= 1) { pollChannelCommand(args); handled = true; }
+          }
+        } else if (word_ok && (strcmp(w, "repeaters") == 0 || strcmp(w, "stale") == 0 || (strcmp(w, "auto") == 0 && *rest))) {
+          pollChannelCommand(args);
+          handled = true;
+        } else if (word_ok && strcmp(w, "wifi") == 0) {
+          wifiCommand(rest);
+          handled = true;
+        } else if (word_ok && strcmp(w, "clock") == 0 && (*rest == 0 || strcmp(r1, "drift") == 0 || strcmp(r1, "status") == 0 || strcmp(r1, "reset") == 0)) {
+          clockCommand(rest);   // ("!clock Tuna" is the CLI command for that repeater: not here)
+          handled = true;
+        }
+        if (!handled) {
+          char nm[CHAT_NAME_MAX + 8];
+          chatCleanName(text, nl, nm);
+          uint16_t who = chatHash(nm, (int)strlen(nm));
+          handled = convHear(c, who, false);
+        }
+        if (handled) return;
+      }
+    }
+  }
   sleepOffHear(text);   // a pending '!sleep cycle off': did that repeater just wake up, or answer?
   uint32_t now = cmdbotNow();
   uint32_t rtc = getRTCClock()->getCurrentTime();
   int32_t sod = rtc < CLOCK_VALID_AFTER ? -1 : (int32_t)((rtc + BRISBANE_UTC_OFFSET_SECS) % 86400UL);
   const char* q = cbHear(text, now, _prefs.node_name, sod);
   pollForgetLedger();   // the ledger may have just learned a repeater that was being polled
-  if (q != NULL) cmdbotAnswer(q, sod);
+  if (q != NULL) {
+    cmdbotAnswer(q, sod);
+  } else if (pollEnabled()) {   // a "!" message nobody could use: say so once (never for the bot's own messages)
+    const char* b = strstr(text, ": ");
+    if (b != NULL) {
+      int nl = (int)(b - text);
+      b += 2;
+      while (*b == ' ') b++;
+      bool own = nl == (int)strlen(_prefs.node_name) && strncmp(text, _prefs.node_name, nl) == 0;
+      if (b[0] == '!' && b[1] != 0 && !own) chanEnqueueSoon("I can't do that yet. Ask about a repeater (battery, temp, tx, neighbours, version...) or say help");
+    }
+  }
 }
 
 // ---- "!sleep cycle off Tuna" on the command channel ----
@@ -4586,6 +6222,7 @@ void MyMesh::sleepOffCommand(const char* name) {
 }
 
 void MyMesh::sleepOffSend(SleepOff* s) {
+  if (!clockCmdOk()) return;   // the clock is not checked: no command now (the service tries again until its deadline)
   char cmd[CHAN_MSG_MAX + 1];
   snprintf(cmd, sizeof(cmd), "<sleep cycle off %s>", s->name);
   chanEnqueueSoon(cmd);
@@ -4707,12 +6344,14 @@ void MyMesh::onGroupDataRecv(mesh::Packet* packet, uint8_t type, const mesh::Gro
     blockNameCheckText((const char*)&data[5]);
     return;
   }
+  clockFix((const char*)&data[5], ts);   // your message sets / corrects the bot's clock first (so the relay it may start is stamped right)
   cmdbotHear((const char*)&data[5], ts);   // command channel bot (and the "!poll" commands): remember what the repeaters post, answer "!" questions
   relayCollect((const char*)&data[5]);   // trail bot relay: a repeater's reply to the relayed command (and a watch for other 'get' commands)
   // item 44: any valid <...> message on the command channel can set an unset or stale clock, before the command runs
   uint32_t behind_s = 0;
   bool was_unset = false;
   bool synced = chanClockSync((const char*)&data[5], ts, &behind_s, &was_unset);
+  if (synced) clkNoteSet(&clk, getRTCClock()->getCurrentTime());   // item 44 set the clock from a <...> message: that is a check
   uint16_t enq_before = chan_enq_count;
   handleChannelCommand((const char*)&data[5], ts, (int)packet->getPathHashCount());
   if (synced) chanClockNotice(behind_s, was_unset, chan_enq_count != enq_before);
@@ -6135,6 +7774,8 @@ void MyMesh::loop() {
   if (!sleeping) botService();    // post queued trail bot replies while the radio is awake
   if (!sleeping) relayService();  // trail bot relay: collect the replies, then queue the results
   if (!sleeping) pollService();   // poll bot: start a due poll, wait for its answers, post the result
+  if (!sleeping) convService();   // conversation bot: retries asked for later, a trailbot repeater's answer
+  wikiService();                  // hike bot: Wikipedia answers (and WiFi, which is switched off while the radio sleeps)
   if (!sleeping) sleepOffService();   // '!sleep cycle off <name>': send it when that repeater is awake
 
   // A packet leaves the send queue when its transmission STARTS, and the transmission takes seconds.

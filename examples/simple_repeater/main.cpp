@@ -2,6 +2,7 @@
 #include <Mesh.h>
 
 #include "MyMesh.h"
+#include "DriftClock.h"   // the clock the mesh reads: the hardware clock with a software drift correction (see ClockGuard.h)
 
 #ifdef DISPLAY_CLASS
   #include "UITask.h"
@@ -16,7 +17,9 @@
 StdRNG fast_rng;
 SimpleMeshTables tables;
 
-MyMesh the_mesh(board, radio_driver, *new ArduinoMillis(), fast_rng, rtc_clock, tables);
+DriftRTCClock drift_clock(rtc_clock);   // (the trail bot stamps the <...> commands it relays: a clock that runs fast would drag the other repeaters forward)
+
+MyMesh the_mesh(board, radio_driver, *new ArduinoMillis(), fast_rng, drift_clock, tables);
 
 #if defined(NRF52_PLATFORM)
 // Hardware watchdog (item 43): reboots the node if loop() stops feeding it for 30 minutes.
@@ -129,6 +132,7 @@ void setup() {
 
   sensors.begin();
 
+  the_mesh.setDriftClock(&drift_clock);   // (before begin(): it loads the saved correction)
   the_mesh.begin(fs);
 
 #ifdef DISPLAY_CLASS

@@ -37,6 +37,10 @@
 #include <helpers/RoutingPolicy.h>
 #include "RateLimiter.h"
 #include "PollBot.h"      // poll bot: neighbour lists of selected repeaters, read with a guest login (pure functions and data)
+#include "RemoteCli.h"    // remote management of added (standard firmware) repeaters: command classes, paging, time words (pure functions)
+#include "ConvTypes.h"    // the conversational command bot: the request structure (the engine itself, ConvBot.h, is only in MyMesh.cpp)
+#include "ClockGuard.h"    // keeps the bot's clock honest: drift correction, what a reference tells us, the relay guard (pure functions)
+#include "WikiBot.h"      // Wikipedia lookups for the hike bot (pure functions); the network part is WikiNet.h, only in MyMesh.cpp
 struct HikeSelf;          // SelfBot.h: the repeater's own readings, for questions put to the trail bot about itself
 
 #ifdef WITH_BRIDGE
@@ -94,7 +98,10 @@ struct NeighbourInfo {
 #define MAX_FILTER_KEYS 4       // extra read-only channel keys ('filterchan')
 #define RON_SNAPS 25            // radio-on snapshots kept: boot + one per hourly log moment (25 = exactly 24 h span)
 
-#define POLL_KEYS_FILE "/poll_keys"   // poll bot: the public keys of the selected repeaters (PollBot.h pollKeysPack)
+#define POLL_KEYS_FILE "/poll_keys"   // poll bot: the public keys and passwords of the selected repeaters (PollBot.h pollKeysPack)
+#define CLOCK_FILE     "/clock"       // the clock's drift correction (ppm) and whether it has been learned
+#define WIFI_FILE      "/wifi"        // WiFi name, password and on / off (the Wikipedia lookup for the hike bot)
+#define CB_NAME_MAX_H  31             // (the same as CB_NAME_MAX in CmdBot.h, which only MyMesh.cpp includes)
 #define BOT_KEY_FILE "/bot_key"   // trail bot channel key (item 32), same layout as /chan_key
 #define TEST_KEY_FILE "/test_key" // #test channel keys ('testchan'): TEST_CH_MAX records of 33 bytes, same layout as /chan_key
 #define TEST_CH_MAX  3            // most test channels at once (one on/off switch for all of them)
@@ -126,6 +133,8 @@ struct NeighbourInfo {
 #define BOT_CH_CALC  (BOT_CH_TEST + TEST_CH_MAX)   // the calculator channel ('calcchan'): answers only maths and unit conversions
 
 #define PACKET_LOG_FILE  "/packet_log"
+
+class DriftRTCClock;   // (DriftClock.h, included by main.cpp and MyMesh.cpp)
 
 class MyMesh : public mesh::Mesh, public CommonCLICallbacks {
   FILESYSTEM* _fs;
@@ -289,6 +298,85 @@ class MyMesh : public mesh::Mesh, public CommonCLICallbacks {
   bool poll_gap_on;             // waiting out the gap after the last poll
   unsigned long poll_gap_until;
 
+
+  // ---- remote management of added repeaters (RemoteCli.h) and the conversational command bot (ConvBot.h) ----
+  // A job = log in to one added repeater (with its stored password: admin only; without one: a blank, guest login) and send it one
+  // CLI command, a status request or a telemetry request. One job runs at a time (it uses the poll machinery: poll_cur), after any
+  // poll that was asked for by a command and before the scheduled polls. All in RAM.
+  enum { RD_RAW = 0, RD_CONV = 1, RD_SLEEP = 2, RD_WAKE = 3, RD_AUTOWAKE = 4 };   // what happens with the answer
+  #define RJ_Q_MAX 8
+  struct RemoteJob {
+    uint8_t used;
+    int8_t slot;               // the repeater (poll_reps slot)
+    uint8_t kind;              // PJ_CLI / PJ_STATUS / PJ_TELEM
+    uint8_t deliver;           // RD_*
+    uint8_t topic;             // CT_*: what the answer is for (RD_CONV)
+    uint8_t step;              // sleep / wake: 0 = the set, 1 = the check
+    uint16_t who;              // who asked (0 = nobody)
+    uint32_t minutes;          // RD_SLEEP: how long (0 = until woken)
+    uint8_t idlen;
+    uint8_t id[3];
+    char cli[CV_CLI_LEN + 1];
+  };
+  RemoteJob rj_q[RJ_Q_MAX];
+  RemoteJob rj_cur;            // the job that is running (used = 1) on poll_cur
+  uint16_t poll_ask_who;       // who asked for the poll that is running (a conversation answer or a retry question follows)
+  int8_t poll_ask_slot;
+  uint8_t poll_ask_topic;      // CT_NEIGH or CT_SNR
+  uint8_t poll_ask_idlen;
+  uint8_t poll_ask_id[3];
+  char* rc_held[POLL_MAX_REPS];        // the rest of a long reply, for '!more <name>' (malloc'd, dropped by the next command to that repeater)
+  uint16_t rc_held_len[POLL_MAX_REPS];
+  uint16_t rc_held_pos[POLL_MAX_REPS];
+  struct LaterReq {            // "try again later": RAM only; dropped if the radio was asleep when it fell due
+    uint8_t used;
+    uint16_t who;
+    uint32_t due_rtc;
+    CvIntent in;
+  };
+  LaterReq later_q[4];
+  uint16_t later_note_who[4];  // people to tell (at their next message) that a retry was dropped
+  uint8_t later_note_n;
+  struct TrailFetch {          // a live request to a trailbot repeater on the channel, waiting for the ledger to learn the answer
+    uint8_t on;
+    uint16_t who;
+    uint8_t topic;
+    char name[CB_NAME_MAX_H + 1];
+    uint32_t before;           // the ledger time stamp of that value when asked
+    unsigned long deadline_ms;
+  };
+  TrailFetch tfetch;
+  // Wikipedia for the hike bot (WikiBot.h, WikiNet.h): only on the bot channel, only with a connection, after the hike bot had nothing
+  struct WikiReq {
+    uint8_t on;
+    uint16_t who;
+    uint8_t ch;
+    char term[WK_TERM_MAX + 1];
+    unsigned long deadline_ms;
+    char fb[BOT_Q_MAX][BOT_MSG_MAX + 1];   // the normal hike bot reply, used when there is no answer
+    uint8_t fb_n;
+  };
+  WikiReq wk;
+  unsigned long wk_next_ms;    // one lookup every 5 seconds at most
+  struct WkMore {              // the rest of an article introduction, for '!more' in the hike channel (per person)
+    uint16_t who;
+    unsigned long stamp;
+    int pos;
+    char text[WK_TEXT_MAX + 1];
+  };
+  WkMore wk_more[4];
+  bool wifi_on;                // '!wifi on|off' (kept in flash with the name and password)
+  char wifi_ssid[33];
+  char wifi_pass[65];
+
+
+  // ---- the clock guard (ClockGuard.h): your messages correct the bot's clock; relays need a recent check ----
+  DriftRTCClock* drift;            // the clock the mesh reads (main.cpp): carries the software drift correction
+  ClockModel clk;                  // what the last references told us
+  uint32_t last_clk_ts;            // the newest message stamp used as a reference (a replay never counts twice)
+  uint32_t last_cmd_post_ts;       // the stamp of the last <...> command the bot posted (the next must be newer)
+  unsigned long clk_note_ms;       // the last "relay held" note (at most one an hour)
+
   int16_t cmd_hops;             // hops the channel command being run took to reach us (-1 = not from the channel)
   bool sleep_cmd_flag;          // set by startSleep(): the command being run started a sleep
   bool neighbor_alert_enabled;   // item 53: post 'New neighbour discovered' (RAM only, on after boot)
@@ -328,6 +416,7 @@ class MyMesh : public mesh::Mesh, public CommonCLICallbacks {
   bool report_armed;
   unsigned long report_due_at;
   uint32_t last_cmd_ts;   // newest channel command accepted (older/equal ones are ignored: replay protection)
+  uint32_t last_bang_ts;  // newest '!' message the poll / conversation bot has handled (its own replay protection)
   bool from_channel;      // true while a command received on the channel is being run
   unsigned long sleep_target_at;   // 'sleep until': the wake time, counted from the command
   bool sleep_target_abs;
@@ -447,6 +536,44 @@ class MyMesh : public mesh::Mesh, public CommonCLICallbacks {
   void pollSendReq(PollRep* r);
   void pollFinish(PollRep* r, bool ok);
   void pollOnResponse(int slot, const uint8_t* data, size_t len);
+  // remote management (RemoteCli.h) and the conversational bot (ConvBot.h)
+  int pollFindTarget(const char* text);   // the one selected repeater a name or key start names: its slot, -1 none, -2 more than one
+  static bool rcTargetThunk(void* ctx, const char* text);
+  bool rjEnqueue(int slot, uint8_t kind, uint8_t deliver, uint8_t topic, uint16_t who, const char* cli, uint32_t minutes, const uint8_t* id, uint8_t idlen);
+  bool rjStartNext();
+  void pollSendCli(PollRep* r, const char* cli);
+  void pollSendStat(PollRep* r, uint8_t req_type);
+  void pollOnText(int slot, const uint8_t* data, size_t len);
+  void rjFinish(PollRep* r, int result, const char* text);
+  void rjLearn(PollRep* r, const char* cli, const char* text);
+  void rjSleepDone(PollRep* r, const RemoteJob& job, int result, const char* text);
+  const char* pollRouteSleeper(const PollRep* r);
+  const char* pollRouteVia(const PollRep* via);
+  void rcSendBatch(int slot);
+  void trailAsk(uint16_t who, int topic, const char* name, const uint8_t* id, int idlen);
+  void rcPost(int slot, const char* text, uint16_t who);
+  void rcMore(int slot, uint16_t who);
+  void wakeService(uint32_t rtc);
+  int convBuildNames();
+  bool convHear(const char* body, uint16_t who, bool raw_form);
+  void convExecute(uint16_t who, const CvIntent& in);
+  void convReadOne(uint16_t who, const CvIntent& in, int name_idx);
+  bool convSavedAdded(PollRep* r, int topic, bool fresh, char* out, int cap);
+  bool convSavedTrail(const char* name, int topic, char* out, int cap);
+  void convAskFailed(uint16_t who, const char* name, bool no_reply, bool allow_retry = true);
+  void convService();
+  void convScheduleLater(uint16_t who, const CvIntent& in);
+  void wikiService();
+  bool wikiStart(uint16_t who, uint8_t ch, const char* term, int fb_n);
+  bool wikiMore(uint16_t who, uint8_t ch);
+  bool wifiCommand(const char* args);
+  void wifiSaveLoad(bool save);
+  void clockFix(const char* text, uint32_t ts);
+  void clockApply(int r, uint32_t set_to, int32_t dp, uint32_t now, int32_t err);
+  void clockGuardNote(bool catching_up, uint32_t age);
+  bool clockCmdOk();   // may a <...> command be posted now? (every poster of one asks)
+  bool clockCommand(const char* args);
+  void clockSaveLoad(bool save);
   void pollListReply(bool stale);
   void pollChannelCommand(const char* args);
   void pollRelayScan(int want, RelayEntry* out, int* elig, int* nh);   // poll bot: the selected repeaters' answers for the relay in progress
@@ -536,6 +663,7 @@ protected:
 public:
   MyMesh(mesh::MainBoard& board, mesh::Radio& radio, mesh::MillisecondClock& ms, mesh::RNG& rng, mesh::RTCClock& rtc, mesh::MeshTables& tables);
 
+  void setDriftClock(DriftRTCClock* d) { drift = d; }
   void begin(FILESYSTEM* fs);
   void sendNodeDiscoverReq();
   const char* getFirmwareVer() override { return FIRMWARE_VERSION; }
@@ -611,7 +739,7 @@ public:
   // true while timed channel work is waiting (ESP32 only): the main loop must not light-sleep for up to 30 s then
   bool needsFastLoop() const {
 #if defined(ESP32)
-    return sleep_pending || ((chan_q_n > 0 || bot_q_n > 0 || relay_active || poll_cur >= 0) && !sleeping);
+    return sleep_pending || ((chan_q_n > 0 || bot_q_n > 0 || relay_active || poll_cur >= 0 || wk.on || tfetch.on) && !sleeping);
 #else
     return false;
 #endif

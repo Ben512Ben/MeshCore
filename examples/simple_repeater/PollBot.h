@@ -50,13 +50,35 @@
 
 #define POLL_PEER_FLAG    0x1000  // in matching_peer_indexes[]: the peer is a polled repeater (the low byte is its slot)
 
-enum { PS_IDLE = 0, PS_WAIT_LOGIN = 1, PS_WAIT_REQ = 2 };
+enum { PS_IDLE = 0, PS_WAIT_LOGIN = 1, PS_WAIT_REQ = 2, PS_WAIT_CLI = 3, PS_WAIT_STAT = 4 };
+
+// what a login is for: the poll (neighbour list), a CLI command (admin), or a guest status / telemetry request
+enum { PJ_POLL = 0, PJ_CLI = 1, PJ_STATUS = 2, PJ_TELEM = 3 };
+
+#define POLL_PW_MAX       31      // longest password kept (the repeater's own limit is 15)
+#define POLL_CLI_TO_MS    30000UL // wait for the reply to a CLI command (it is never sent twice by itself)
+
 
 struct PollNb {            // one neighbour of a polled repeater
   uint32_t heard;          // when the polled repeater heard it (our clock, seconds)
   uint8_t key[POLL_KEY_LEN];
   int8_t snr;              // dB x 4, as in the repeater's own table
   uint8_t fresh;           // seen in the poll that is running (entries not seen in a complete poll are dropped)
+};
+
+// What was last learned about an added repeater from live replies (kept in RAM; the age of each value is its own).
+#define POLL_NO_TEMP   (-32768)
+struct PollFacts {
+  uint32_t t_batt, t_up, t_temp, t_tx, t_rep, t_stat, t_ver, t_radio, t_name;
+  uint16_t batt_mv;
+  uint32_t up_s;           // uptime at the moment t_up
+  int16_t temp10;          // 0.1 C, POLL_NO_TEMP = none
+  int16_t noise, rssi, snr4;
+  int8_t tx;               // dBm
+  int8_t repeat;           // -1 unknown, 0 off (asleep), 1 on
+  char ver[24];
+  char radio[40];          // "915.8,250,10,5"
+  char name[POLL_NAME_MAX + 1];   // the name the repeater gave for itself (get name)
 };
 
 struct PollRep {           // one selected repeater
@@ -89,6 +111,17 @@ struct PollRep {           // one selected repeater
   uint32_t req_ts;         // timestamp of the request in flight (the repeater echoes it back)
   unsigned long due_ms;      // millis(): start the poll then
   unsigned long deadline_ms; // millis(): give up waiting for the answer then
+  uint8_t has_pw;          // a password is stored: the login is admin ONLY (no guest fallback); none: a blank (guest) login
+  uint8_t role;            // from the last login reply: 0 unknown, 1 guest, 2 admin
+  uint8_t job;             // PJ_*: what the running login is for
+  uint8_t asleep;          // 1 = put to sleep by the bot (repeat is off)
+  uint8_t wake_tries;      // wake attempts made so far
+  uint8_t wake_busy;       // a wake job is queued or running
+  uint16_t wake_who;       // who put it to sleep (asked again if it does not wake)
+  uint32_t wake_rtc;       // clock (seconds) at which to wake it; 0 = until told to
+  unsigned long wake_next_ms;   // millis(): next wake attempt after a failed one
+  char pw[POLL_PW_MAX + 1];     // the password, plain text, in flash with the key (see pollKeysPack)
+  PollFacts facts;
   PollNb nb[POLL_MAX_NEIGH];
 };
 
@@ -255,12 +288,13 @@ static inline int pollSeenPut(PollSeen* t, int n, const uint8_t* pub, const char
 }
 
 // ---------------------------------------------------------------------------------------------------------------
-// the list of selected keys, saved to flash: 'P', version 1, count (2 bytes, little endian), then count x 32 byte keys.
-// Only 'poll add', 'poll remove' and an automatic drop write it.
+// the list of selected repeaters, saved to flash: 'P', version 2, count (2 bytes, little endian), then count x (32 byte key +
+// 32 byte password). Only 'add', 'remove' and an automatic drop write it. (Passwords are plain text, as agreed.)
 
 #define POLL_KEYS_MAGIC   'P'
-#define POLL_KEYS_VERSION 1
-#define POLL_KEYS_MAXBYTES (4 + POLL_MAX_REPS * 32)
+#define POLL_KEYS_VERSION 2       // 2: every record is the 32 byte key followed by a 32 byte password (NUL padded, all zero = none)
+#define POLL_KEYS_REC     64
+#define POLL_KEYS_MAXBYTES (4 + POLL_MAX_REPS * POLL_KEYS_REC)
 
 // returns the number of bytes written to buf (cap must be at least POLL_KEYS_MAXBYTES)
 static inline size_t pollKeysPack(const PollRep* t, int n, uint8_t* buf, size_t cap) {
@@ -270,7 +304,9 @@ static inline size_t pollKeysPack(const PollRep* t, int n, uint8_t* buf, size_t 
   for (int i = 0; i < n; i++) {
     if (!t[i].used) continue;
     memcpy(&buf[pos], t[i].pub, 32);
-    pos += 32;
+    memset(&buf[pos + 32], 0, 32);
+    if (t[i].has_pw) memcpy(&buf[pos + 32], t[i].pw, POLL_PW_MAX);   // (POLL_PW_MAX + 1 = 32: the last byte stays 0)
+    pos += POLL_KEYS_REC;
     count++;
   }
   buf[0] = POLL_KEYS_MAGIC;
@@ -280,14 +316,18 @@ static inline size_t pollKeysPack(const PollRep* t, int n, uint8_t* buf, size_t 
   return pos;
 }
 
-// Reads a saved file. Up to max_keys keys are copied to keys (32 bytes each). Returns the number of keys, or -1 when the
-// file is not a valid list.
-static inline int pollKeysUnpack(const uint8_t* buf, size_t len, uint8_t* keys, int max_keys) {
+// Reads a saved file. Up to max_keys records are copied: keys (32 bytes each) and pws (32 bytes each, NUL terminated, "" = none).
+// Returns the number of records, or -1 when the file is not a valid list.
+static inline int pollKeysUnpack(const uint8_t* buf, size_t len, uint8_t* keys, uint8_t* pws, int max_keys) {
   if (len < 4 || buf[0] != POLL_KEYS_MAGIC || buf[1] != POLL_KEYS_VERSION) return -1;
   int count = buf[2] | (buf[3] << 8);
-  if (count > POLL_MAX_REPS || len < 4 + (size_t)count * 32) return -1;
+  if (count > POLL_MAX_REPS || len < 4 + (size_t)count * POLL_KEYS_REC) return -1;
   if (count > max_keys) count = max_keys;
-  memcpy(keys, &buf[4], (size_t)count * 32);
+  for (int i = 0; i < count; i++) {
+    memcpy(&keys[(size_t)i * 32], &buf[4 + (size_t)i * POLL_KEYS_REC], 32);
+    memcpy(&pws[(size_t)i * 32], &buf[4 + (size_t)i * POLL_KEYS_REC + 32], 32);
+    pws[(size_t)i * 32 + 31] = 0;
+  }
   return count;
 }
 

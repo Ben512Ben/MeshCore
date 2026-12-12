@@ -30,6 +30,7 @@
  * Every message is at most the budget (134 minus the "<node name>: " prefix) and never starts with '!'.
  */
 
+#include "WikiBot.h"   // general questions the hike bot has no answer for can go to Wikipedia (pure functions; the lookup itself is in MyMesh.cpp)
 #include <stdio.h>
 #include <stdint.h>
 #include <string.h>
@@ -85,6 +86,9 @@ struct HikeCtx {
   HikeSelf self;        // the repeater's own readings (battery, neighbours ...), for questions about the bot itself (SelfBot.h)
   const HikeRelayCmd* relay;   // the relay commands switched on right now, or NULL
   int relay_n;
+  bool wiki_ok;         // the host can look things up on Wikipedia right now (connected, bot channel, not busy)
+  mutable bool wants_wiki;      // OUT: nothing in the bot answered a general question: the host may ask Wikipedia (the chat reply is still written, as the fallback)
+  mutable char wiki_term[WK_TERM_MAX + 1];   // OUT: what to look up
 };
 
 // ---------------------------------------------------------------------------------------------------------------
@@ -3515,6 +3519,8 @@ static HB_NOINLINE int hikebotReply(const HikeCtx* c, const char* text, char out
   // 13. lighter topics (what can you do, help)
   if (hbTopic(&H, 0, 59)) return H.o.n;
 
-  // 14. chat
+  // 14. chat. A general question ("where is Spain?", "who is Seneca?") that nothing above could answer may be looked up on Wikipedia
+  // by the host; the chat reply below is then only the fallback, used when there is no answer.
+  if (c->wiki_ok && wkTerm(text, c->wiki_term, sizeof(c->wiki_term))) c->wants_wiki = true;
   return hbChat(&H, text);
 }
