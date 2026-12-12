@@ -1006,6 +1006,16 @@ MyMesh::MyMesh(mesh::MainBoard &board, mesh::Radio &radio, mesh::MillisecondCloc
   sleep_target_abs = false;
   busy_armed = false;
   busy_until = 0;
+  cmd_to_all = false;
+  beacon_on = false;
+  beacon_chan_set = false;
+  beacon_is_name = false;
+  beacon_interval_s = 300;
+  beacon_name[0] = 0;
+  memset(&beacon_chan, 0, sizeof(beacon_chan));
+  beacon_msg[0] = 0;
+  beacon_next_at = 0;
+  beacon_sent = 0;
   boot_notice_pending = true;   // announce the (re)start on the channel
   boot_notice_armed = false;
   boot_notice_at = 0;
@@ -1852,6 +1862,162 @@ int MyMesh::formatBlockNameList(char* reply, int page) {   // returns the number
   return pages;
 }
 
+// ---------------------- Beacon Mode ----------------------
+// Posts a chosen message to a chosen channel (#name or key) every N seconds, so a mapping app (e.g. MeshMapper) that
+// is out of zone and stuck in passive mode still has something to hear. RAM only: off after every boot.
+// A beacon is only sent while the radio is awake: one that falls due during a sleep goes out right after the radio
+// wakes, and the interval restarts from there.
+
+// build and flood the beacon, the same way postChannel() does, but on the beacon channel
+bool MyMesh::postBeacon() {
+  if (!beacon_chan_set || beacon_msg[0] == 0) return false;
+  uint8_t temp[5 + CHAN_MSG_MAX + 40];
+  uint32_t ts = getRTCClock()->getCurrentTime();
+  memcpy(temp, &ts, 4);
+  temp[4] = 0;   // TXT_TYPE_PLAIN
+  int prefix_len = snprintf((char*)&temp[5], 40, "%s: ", _prefs.node_name);   // <sender>: <msg>
+  if (prefix_len > 39) prefix_len = 39;
+  int text_len = (int)strlen(beacon_msg);
+  if (prefix_len + text_len > CHAN_MSG_MAX) text_len = CHAN_MSG_MAX - prefix_len;
+  memcpy(&temp[5 + prefix_len], beacon_msg, text_len);
+  temp[5 + prefix_len + text_len] = 0;
+  mesh::Packet* pkt = createGroupDatagram(PAYLOAD_TYPE_GRP_TXT, beacon_chan, temp, 5 + prefix_len + text_len);
+  if (pkt == NULL) return false;
+  sendFloodScoped(default_scope, pkt, 0, _prefs.path_hash_mode + 1);
+  return true;
+}
+
+void MyMesh::beaconService() {
+  if (!beacon_on || sleeping) return;
+  if (!millisHasNowPassed(beacon_next_at)) return;
+  beacon_next_at = futureMillis((int)(beacon_interval_s * 1000UL));
+  if (postBeacon()) beacon_sent++;   // (no free packet buffer: this one is skipped)
+}
+
+// beacon <seconds> | beacon off | beacon status | beacon set <#name or key> | beacon send <message>
+bool MyMesh::handleBeaconCommand(char* command, char* reply) {
+  if (memcmp(command, "beacon", 6) != 0 || (command[6] != 0 && command[6] != ' ')) return false;
+  char* sub = command + 6;
+  while (*sub == ' ') sub++;
+
+  if (*sub == 0 || strcmp(sub, "status") == 0) {
+    char chn[40];
+    if (!beacon_chan_set) strcpy(chn, "no channel");
+    else if (beacon_is_name) snprintf(chn, sizeof(chn), "%s", beacon_name);
+    else snprintf(chn, sizeof(chn), "key, hash %02X", beacon_chan.hash[0]);   // never shows the key
+    char head[96];
+    int hl = snprintf(head, sizeof(head), "Beacon %s, every %lus, %s, sent %lu", beacon_on ? "on" : "off",
+                      (unsigned long)beacon_interval_s, chn, (unsigned long)beacon_sent);
+    if (hl >= (int)sizeof(head)) hl = (int)sizeof(head) - 1;
+    int max = CLI_REPLY_MAX;
+    if (from_channel) {   // over the channel "<node name>: " goes in front of the reply
+      int prefix = (int)strlen(_prefs.node_name) + 2;
+      if (prefix > 39) prefix = 39;
+      if (CHAN_MSG_MAX - prefix < max) max = CHAN_MSG_MAX - prefix;
+    }
+    const char* m = beacon_msg[0] ? beacon_msg : "(not set)";
+    int room = max - hl - 7;   // ". Msg: " + message must fit
+    if ((int)strlen(m) > room) {
+      snprintf(reply, CLI_REPLY_MAX + 1, "%s. Msg: %.*s...", head, room > 3 ? room - 3 : 0, m);
+    } else {
+      snprintf(reply, CLI_REPLY_MAX + 1, "%s. Msg: %s", head, m);
+    }
+    return true;
+  }
+
+  if (strcmp(sub, "off") == 0) {
+    bool was_on = beacon_on;
+    beacon_on = false;
+    strcpy(reply, was_on ? "OK - beacon off" : "OK - beacon already off");
+    return true;
+  }
+
+  if (memcmp(sub, "set", 3) == 0 && (sub[3] == 0 || sub[3] == ' ')) {   // beacon set <#name or key>
+    const char* a = sub + 3;
+    while (*a == ' ') a++;
+    uint8_t tmp[32];
+    int len = -1;
+    bool is_name = false;
+    char name[32];
+    name[0] = 0;
+    if (*a != 0) {
+      if (a[0] == '#') {
+        len = hashtagKey(a, tmp);
+        is_name = true;
+        snprintf(name, sizeof(name), "%s", a);
+      } else {
+        len = parseChanKey(a, tmp);   // hex or base64 key
+        if (len < 0 && strlen(a) <= 30) {   // not a key: take it as a #name typed without the '#'
+          name[0] = '#';
+          snprintf(&name[1], sizeof(name) - 1, "%s", a);
+          len = hashtagKey(name, tmp);
+          is_name = true;
+        }
+      }
+    }
+    if (len != 16 && len != 32) {
+      strcpy(reply, "Err - beacon set <#name or key>");
+      return true;
+    }
+    memset(&beacon_chan, 0, sizeof(beacon_chan));
+    memcpy(beacon_chan.secret, tmp, len);
+    mesh::Utils::sha256(beacon_chan.hash, sizeof(beacon_chan.hash), beacon_chan.secret, len);   // same as BaseChatMesh::addChannel()
+    beacon_chan_set = true;
+    beacon_is_name = is_name;
+    if (is_name) {
+      for (char* p = name; *p; p++) *p = (char)lowerc((unsigned char)*p);
+      memcpy(beacon_name, name, sizeof(beacon_name));
+      snprintf(reply, CLI_REPLY_MAX + 1, "OK - beacon channel %s", beacon_name);
+    } else {
+      beacon_name[0] = 0;
+      snprintf(reply, CLI_REPLY_MAX + 1, "OK - beacon channel key, hash %02X", beacon_chan.hash[0]);   // never repeats the key
+    }
+    return true;
+  }
+
+  if (memcmp(sub, "send", 4) == 0 && (sub[4] == 0 || sub[4] == ' ')) {   // beacon send <message>
+    const char* a = sub + 4;
+    while (*a == ' ') a++;
+    if (*a == 0) {
+      strcpy(reply, "Err - beacon send <message>");
+    } else {
+      snprintf(beacon_msg, sizeof(beacon_msg), "%s", a);
+      strcpy(reply, "OK - beacon message set");
+    }
+    return true;
+  }
+
+  if (*sub >= '0' && *sub <= '9') {   // beacon <seconds>: set the interval and turn the beacon on
+    uint32_t v = 0;
+    int digits = 0;
+    const char* q = sub;
+    while (*q >= '0' && *q <= '9' && digits < 7) {
+      v = v * 10 + (uint32_t)(*q - '0');
+      q++;
+      digits++;
+    }
+    if (*q != 0 || v < BEACON_MIN_S || v > BEACON_MAX_S) {
+      snprintf(reply, CLI_REPLY_MAX + 1, "Err - interval must be %d..%d seconds", BEACON_MIN_S, BEACON_MAX_S);
+    } else {
+      beacon_interval_s = v;
+      if (!beacon_chan_set) {
+        strcpy(reply, "Err - interval saved, set a channel first: beacon set <#name or key>");
+      } else if (beacon_msg[0] == 0) {
+        strcpy(reply, "Err - interval saved, set a message first: beacon send <message>");
+      } else {
+        beacon_on = true;
+        // first beacon: 5..15 s, or 5..60 s for 'all' so repeaters enabled together don't all send at once
+        beacon_next_at = futureMillis(cmd_to_all ? getRNG()->nextInt(5000, 60001) : getRNG()->nextInt(5000, 15001));
+        snprintf(reply, CLI_REPLY_MAX + 1, "OK - beacon on, every %lus", (unsigned long)beacon_interval_s);
+      }
+    }
+    return true;
+  }
+
+  strcpy(reply, "Err - beacon <secs>|off|status|set <#name or key>|send <msg>");
+  return true;
+}
+
 // ---------------------- discover and new-neighbour alert (items 52 and 53) ----------------------
 
 // An automatic message that goes out as soon as possible: 1 to 3 seconds when nothing is queued (even inside the gap that
@@ -2429,6 +2595,7 @@ void MyMesh::handleChannelCommand(const char* text, uint32_t ts, int hops) {
                  || strncmp(buf, "filterchan clear", 16) == 0
                  || strcmp(buf, "sleep cycle on") == 0 || strcmp(buf, "sleep cycle off") == 0
                  || strcmp(buf, "sleep auto on") == 0 || strcmp(buf, "sleep auto off") == 0
+                 || strcmp(buf, "beacon") == 0 || strncmp(buf, "beacon ", 7) == 0   // Beacon Mode: every beacon command
                  || (named_only && !to_all);   // item 46
   if (!allowed) return;   // only these commands can be given over the channel
 
@@ -2440,6 +2607,7 @@ void MyMesh::handleChannelCommand(const char* text, uint32_t ts, int hops) {
   from_channel = true;
   sleep_cmd_flag = false;   // startSleep() sets this if the command starts a sleep
   cmd_hops = hops;          // 'status' reports it
+  cmd_to_all = to_all;      // 'beacon <secs>' spreads the first beacon out more for 'all'
   list_pages_pending = 0;   // 'blockname list' sets this when it wants every page sent
   list_pages_kind = 0;
   if (strcmp(buf, "advert") == 0) {   // flood advert: for 'all' delayed at random 2..60 s so repeaters don't all send at once,
@@ -2475,6 +2643,7 @@ void MyMesh::handleChannelCommand(const char* text, uint32_t ts, int hops) {
   }
   from_channel = false;
   cmd_hops = -1;
+  cmd_to_all = false;
   bool started_sleep = sleep_cmd_flag;
   sleep_cmd_flag = false;
   int more_pages = 0;   // 'blockname list' over the channel: pages after the first, as many as the queue can hold (item 38)
@@ -2536,6 +2705,8 @@ bool MyMesh::handleSleepCommands(uint32_t sender_timestamp, char* command, char*
 bool MyMesh::handleSleepCommandsInner(uint32_t sender_timestamp, char* command, char* reply) {
   size_t cl = strlen(command);
   while (cl > 0 && command[cl - 1] == ' ') command[--cl] = 0;   // trim trailing spaces
+
+  if (handleBeaconCommand(command, reply)) return true;   // Beacon Mode
 
   if (strcmp(command, "sleep cycle on") == 0) {
     if (cycle_active) {
@@ -3323,6 +3494,7 @@ void MyMesh::loop() {
   blockNoticeService();    // announce newly auto-blocked repeaters
   discoverReportService();   // item 52
   if (!sleeping) chanService();   // post queued channel messages while the radio is awake
+  beaconService();               // Beacon Mode (only sends while the radio is awake)
 
   // A packet leaves the send queue when its transmission STARTS, and the transmission takes seconds.
   // So after the last queued send, stay awake for a quiet period before the radio may go to sleep.

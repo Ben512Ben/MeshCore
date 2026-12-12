@@ -94,6 +94,10 @@ struct NeighbourInfo {
 
 #define PACKET_LOG_FILE  "/packet_log"
 
+// Beacon Mode: a chosen message posted to a chosen channel at a chosen interval (RAM only, off after every boot)
+#define BEACON_MIN_S     60      // shortest interval
+#define BEACON_MAX_S     86400   // longest interval: 24 h
+
 class MyMesh : public mesh::Mesh, public CommonCLICallbacks {
   FILESYSTEM* _fs;
   uint32_t last_millis;
@@ -178,6 +182,7 @@ class MyMesh : public mesh::Mesh, public CommonCLICallbacks {
   uint32_t chanallow_adv_dropped;   // flood adverts not relayed (item 36)
 
   int16_t cmd_hops;             // hops the channel command being run took to reach us (-1 = not from the channel)
+  bool cmd_to_all;              // true while a channel command addressed to 'all' is being run
   bool sleep_cmd_flag;          // set by startSleep(): the command being run started a sleep
   bool neighbor_alert_enabled;   // item 53: post 'New neighbour discovered' (RAM only, on after boot)
   bool disc_report_on;           // item 52: a channel 'discover neighbors' is waiting to post its follow-up
@@ -220,6 +225,16 @@ class MyMesh : public mesh::Mesh, public CommonCLICallbacks {
   bool sleep_target_abs;
   bool busy_armed;                 // sending seen recently ...
   unsigned long busy_until;        // ... radio stays on until a quiet period has passed
+  // Beacon Mode (RAM only, off after every boot)
+  bool beacon_on;                       // sending is enabled
+  bool beacon_chan_set;                 // a channel has been set
+  bool beacon_is_name;                  // channel was given as a #name (false = a key: only its hash is ever shown)
+  uint32_t beacon_interval_s;           // seconds between beacons
+  char beacon_name[32];                 // the #name, lowercase (only when beacon_is_name)
+  mesh::GroupChannel beacon_chan;       // destination channel
+  char beacon_msg[CHAN_MSG_MAX + 1];    // outgoing text ("" = not set)
+  unsigned long beacon_next_at;         // millis() when the next beacon is due
+  uint32_t beacon_sent;                 // beacons sent since boot
   bool boot_notice_pending, boot_notice_armed;   // 'Rebooted' channel message after start-up
   unsigned long boot_notice_at;
   // watchdog / radio health (item 43)
@@ -281,6 +296,9 @@ class MyMesh : public mesh::Mesh, public CommonCLICallbacks {
   void queueReport();
   void formatStatus(char* reply);
   bool postChannel(const char* text);
+  bool postBeacon();
+  bool handleBeaconCommand(char* command, char* reply);
+  void beaconService();
   void chanEnqueue(const char* text, uint32_t gap_after_ms, bool is_report = false);
   void chanDropReports();
   void chanService();
@@ -427,7 +445,8 @@ public:
   // true while timed channel work is waiting (ESP32 only): the main loop must not light-sleep for up to 30 s then
   bool needsFastLoop() const {
 #if defined(ESP32)
-    return sleep_pending || (chan_q_n > 0 && !sleeping);
+    return sleep_pending || (chan_q_n > 0 && !sleeping)
+           || (beacon_on && !sleeping && millisHasNowPassed(beacon_next_at - 35000UL));   // a beacon is due within 35 s
 #else
     return false;
 #endif
