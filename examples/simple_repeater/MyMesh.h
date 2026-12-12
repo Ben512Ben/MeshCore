@@ -95,7 +95,7 @@ struct NeighbourInfo {
 #define PACKET_LOG_FILE  "/packet_log"
 
 // Beacon Mode: a chosen message posted to a chosen channel at a chosen interval (RAM only, off after every boot)
-#define BEACON_MIN_S     60      // shortest interval
+#define BEACON_MIN_S     1       // shortest interval: 1 second
 #define BEACON_MAX_S     86400   // longest interval: 24 h
 
 class MyMesh : public mesh::Mesh, public CommonCLICallbacks {
