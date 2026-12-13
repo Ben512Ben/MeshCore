@@ -72,6 +72,23 @@ static const ChatRule CHAT_RULES[] = {
   {"weather;forecast", 65, 0,
    "I can't see the weather. Check bom.gov.au or the BOM app before you walk."},
 
+  // ============ moods and small talk ============
+  {"excited;stoked;pumped;can not wait;cannot wait", 61, 0,
+   "Love that energy! What's got you fired up?|Ha, you sound stoked. What's the plan?|That's awesome. I'm keen to hear about it.|Nice! Big day coming up?"},
+  {"knackered;exhausted;so tired;buggered;worn out;wrecked", 61, 0,
+   "Ouch, sounds like you earned a sit down.|Oof. Feet up, you've done enough.|That's a proper tired. Big one, was it?|Fair enough. Get some food and a rest in."},
+  {"frustrated;annoyed;fed up;cranky;over it", 61, 0,
+   "Ugh, that's frustrating. What happened?|Yeah, that'd get to me too.|Fair enough to be over it. Want to vent?|That's a pain. I'm listening."},
+  {"same here;me too;same", 21, 0,
+   "Ha, good to know it's not just you.|Yeah? Great minds.|Fair enough!"},
+  {"not really;not much", 21, 0,
+   "Fair enough. We can talk about something else.|No worries.|All good, no pressure."},
+  {"yeah nah;nah all good;all good", 21, 0,
+   "No dramas.|Sweet as.|Good stuff."},
+  {"awesome;amazing;beautiful;was great;so good", 41, 0,
+   "That sounds brilliant.|Love it. What was the best bit?|Nice, those are the good days."},
+  {"bored;nothing to do", 45, 0,
+   "Sounds like you need a walk. Ask me for one!|Boredom's a fine excuse to get outside.|Want a walk idea?"},
   // ============ feelings ============
   {"depressed;hopeless;miserable;unhappy;lonely;anxious;overwhelmed;anxiety;depression", 60, 0,
    "I'm sorry you feel that way, @. Talking to a real person helps. Lifeline is 13 11 14.|That sounds heavy, @. Is there someone you can talk to? Lifeline is 13 11 14.|I'm only a bot, but I'm listening. What's making you feel that way?"},

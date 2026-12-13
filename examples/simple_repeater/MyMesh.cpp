@@ -1111,7 +1111,21 @@ MyMesh::MyMesh(mesh::MainBoard &board, mesh::Radio &radio, mesh::MillisecondCloc
   memset(&tfetch, 0, sizeof(tfetch));
   memset(&wk, 0, sizeof(wk));
   wk_next_ms = 0;
-  memset(wk_more, 0, sizeof(wk_more));
+  cmd_to_all = false;
+  beacon_on = false;
+  beacon_chan_set = false;
+  beacon_is_name = false;
+  beacon_interval_s = 300;
+  beacon_name[0] = 0;
+  memset(&beacon_chan, 0, sizeof(beacon_chan));
+  beacon_msg[0] = 0;
+  beacon_next_at = 0;
+  beacon_sent = 0;
+  beacon_key_len = 0;
+  wk_more = NULL;
+  wk_more_n = 0;
+  memset(wk_choice, 0, sizeof(wk_choice));
+  selfh_next_ms = 0;
   wifi_on = false;
   wifi_ssid[0] = 0;
   wifi_pass[0] = 0;
@@ -1215,6 +1229,9 @@ void MyMesh::begin(FILESYSTEM *fs) {
   // TODO: key_store.begin();
   region_map.load(_fs);
   loadChannelKey();   // channel key saved by 'channel set'
+  wk_more = (WkMore*)psBuf(sizeof(WkMore) * 4);   // PSRAM is ready by now (not in the constructor)
+  wk_more_n = wk_more ? 4 : 0;
+  loadBeaconChannel();   // beacon channel saved by 'beacon set' (the beacon itself stays off)
   loadBotKey();       // trail bot key saved by 'botchan set' (the bot itself stays off until 'botchan on')
   loadTestKeys();     // test channel keys saved by 'testchan set' (they stay off until 'testchan on')
   loadCalcKey();      // calculator channel key saved by 'calcchan set' (it stays off until 'calcchan on')
@@ -2723,6 +2740,23 @@ void MyMesh::botUserDone(uint16_t id) {
   bot_cd[pick].ready_at = futureMillis(BOT_USER_COOLDOWN_MS);
 }
 
+// once an hour: a sample for "has anything changed?" and "lower than usual?"
+void MyMesh::selfSample() {
+  if (!millisHasNowPassed(selfh_next_ms)) return;
+  selfh_next_ms = futureMillis(3600000UL);
+  HikeSelf sv;
+  botSelfReadings(&sv);
+  uint16_t ids[SELF_HIST_N];
+  int n = 0;
+#if MAX_NEIGHBOURS
+  for (int i = 0; i < MAX_NEIGHBOURS && n < SELF_HIST_N; i++) {
+    if (neighbours[i].heard_timestamp == 0) continue;
+    ids[n++] = (uint16_t)((neighbours[i].id.pub_key[0] << 8) | neighbours[i].id.pub_key[1]);
+  }
+#endif
+  selfHistAdd(&sv, ids, n);
+}
+
 // The repeater's own readings for the trail bot's answers about itself (SelfBot.h): "how are you feeling?", "how's your battery?".
 // Read-only: nothing here changes any setting. The same figures the cmdbot ledger and the daily report use.
 void MyMesh::botSelfReadings(HikeSelf* s) {
@@ -2806,6 +2840,11 @@ void MyMesh::handleBotMessage(const char* text, int hops, float snr, int rssi, u
     while (*mw == ' ') mw++;
     if (lowerc((unsigned char)mw[0]) == 'm' && lowerc((unsigned char)mw[1]) == 'o' && lowerc((unsigned char)mw[2]) == 'r' && lowerc((unsigned char)mw[3]) == 'e' &&
         (mw[4] == 0 || mw[4] == ' ' || mw[4] == '?' || mw[4] == '!') && wikiMore(who, ch)) return;
+  {
+    const char* d = body + 2;   // "!2": a choice from a "which one?" list
+    while (*d == ' ' || *d == '!') d++;
+    if (d[0] >= '1' && d[0] <= '5' && (d[1] == 0 || d[1] == ' ') && wikiPick(who, ch, d[0] - '0')) return;
+  }
   }
   if (ch != BOT_CH_CALC && relayRequest(body + 1, who, ch)) return;                      // a relay command ("!ver all"): posted on the command channel, answered later
   HikeCtx hc;
@@ -2840,7 +2879,8 @@ void MyMesh::handleBotMessage(const char* text, int hops, float snr, int rssi, u
   // the reply is written straight after the messages already waiting; there is always room for BOT_Q_MAX more while
   // fewer than BOT_ANS_MAX answers wait (an answer is never longer than BOT_Q_MAX messages)
   int n = hikebotReply(&hc, body + 1, bot_q + bot_q_n);
-  if (hc.wants_wiki && wikiStart(who, ch, hc.wiki_term, n > 0 ? n : 0)) return;   // the answer (or the reply written above) follows in wikiService()
+  if (hc.wiki_more && wikiMore(who, ch)) return;
+  if (hc.wants_wiki && wikiStart(who, ch, hc.wiki_term, n > 0 ? n : 0, hc.wiki_q)) return;   // the answer (or the reply written above) follows in wikiService()
   if (n <= 0) return;
   if (n > BOT_Q_MAX) n = BOT_Q_MAX;
   botCommit(ch, who, n, true);
@@ -2940,6 +2980,7 @@ bool MyMesh::chanCommandAllowed(const char* buf, bool to_all) const {
                  || strncmp(buf, "filterchan clear", 16) == 0
                  || strcmp(buf, "sleep cycle on") == 0 || strcmp(buf, "sleep cycle off") == 0
                  || strcmp(buf, "sleep auto on") == 0 || strcmp(buf, "sleep auto off") == 0
+                 || strcmp(buf, "beacon") == 0 || strncmp(buf, "beacon ", 7) == 0   // Beacon Mode: every beacon command
                  || (named_only && !to_all);   // item 46
   return allowed;
 }
@@ -5950,15 +5991,16 @@ static int wikiBatch(char (*dst)[BOT_MSG_MAX + 1], const char* text, int* pos, i
 
 // a lookup is wanted: hold the normal reply (the n messages already written at bot_q + bot_q_n) and ask. False = no lookup (the
 // caller sends the normal reply as before).
-bool MyMesh::wikiStart(uint16_t who, uint8_t ch, const char* term, int fb_n) {
+bool MyMesh::wikiStart(uint16_t who, uint8_t ch, const char* term, int fb_n, const char* question, int mode) {
 #if defined(ESP32) && defined(WIKI_ENABLED)
-  if (ch != BOT_CH_BOT || !wifi_on || sleeping || wk.on || !wikinetConnected() || !millisHasNowPassed(wk_next_ms)) return false;
-  if (wkBlocked(term, "")) return false;   // an unsuitable subject: never asked
+  if (ch != BOT_CH_BOT || !wifi_on || sleeping || wk.on || !wikinetConnected() || (mode == 0 && !millisHasNowPassed(wk_next_ms))) return false;
   if (fb_n < 0) fb_n = 0;
   if (fb_n > BOT_Q_MAX) fb_n = BOT_Q_MAX;
-  if (!wikinetStart(term)) return false;
+  if (!wikinetStart(term, mode)) return false;
   memset(&wk, 0, sizeof(wk));
   wk.on = 1;
+  wk.mode = (uint8_t)mode;
+  snprintf(wk.q, sizeof(wk.q), "%s", question);
   wk.who = who;
   wk.ch = ch;
   snprintf(wk.term, sizeof(wk.term), "%s", term);
@@ -5984,16 +6026,44 @@ void MyMesh::wikiService() {
   if (bot_ans_n >= BOT_ANS_MAX) { wk.on = 0; return; }   // no room to answer: dropped, like any request when the queue is full
   int n = 0;
   int budget = wikiBudget(_prefs.node_name);
-  if (r == 1 && json != NULL && !timeout) {
+  if (r == 1 && json != NULL && !timeout && wk.mode == 1) {   // the titles for "which one?"
+    static char titles[WK_CHOICES][WK_TITLE_MAX + 1];
+    int count = wkTitles(json, wk.term, titles);
+    if (count > 0) {
+      WkChoice* c = &wk_choice[0];
+      for (int i = 0; i < 4; i++) {
+        if (wk_choice[i].who == wk.who || wk_choice[i].who == 0) { c = &wk_choice[i]; break; }
+        if ((long)(wk_choice[i].expires_ms - c->expires_ms) < 0) c = &wk_choice[i];
+      }
+      c->who = wk.who;
+      c->n = (uint8_t)count;
+      c->expires_ms = futureMillis(600000UL);
+      snprintf(c->q, sizeof(c->q), "%s", wk.q);
+      memcpy(c->title, titles, sizeof(titles));
+      int room = budget > BOT_MSG_MAX ? BOT_MSG_MAX : budget;
+      int len = snprintf(bot_q[bot_q_n], BOT_MSG_MAX + 1, "Which one? Send !1 to !%d.", count);
+      n = 1;
+      for (int i = 0; i < count; i++) {
+        char item[WK_TITLE_MAX + 8];
+        snprintf(item, sizeof(item), "%d) %s", i + 1, titles[i]);
+        if (len + 1 + (int)strlen(item) > room && n < BOT_Q_MAX) { n++; len = 0; }
+        char* dst = bot_q[bot_q_n + n - 1];
+        len += snprintf(dst + len, BOT_MSG_MAX + 1 - len, "%s%s", len ? " " : "", item);
+        if (len > BOT_MSG_MAX) len = BOT_MSG_MAX;
+      }
+    }
+  } else if (r == 1 && json != NULL && !timeout) {
     char title[WK_TITLE_MAX + 1];
-    static char text[WK_TEXT_MAX + 1];
-    int pr = wkParse(json, wk.term, title, sizeof(title), text, sizeof(text));
-    if (pr == WK_OK && !wkBlocked(wk.term, text) && !wkBlocked(title, "")) {
+    static char* text = NULL;
+    if (!text) text = (char*)psBuf(WK_TEXT_MAX + 1);
+    int qt = wkQType(wk.q);
+    int pr = text ? wkParse(json, wk.term, title, sizeof(title), text, WK_TEXT_MAX + 1, qt == WQ_WHEN, wk.mode == 2) : WK_BAD;
+    if (pr == WK_OK && wk_more_n && wkBestFirst(text, qt, wk.q)) {
       WkMore* m = NULL;
-      for (int i = 0; i < 4; i++) if (wk_more[i].who == wk.who) { m = &wk_more[i]; break; }
+      for (int i = 0; i < wk_more_n; i++) if (wk_more[i].who == wk.who) { m = &wk_more[i]; break; }
       if (m == NULL) {
         m = &wk_more[0];
-        for (int i = 0; i < 4; i++) {
+        for (int i = 0; i < wk_more_n; i++) {
           if (wk_more[i].who == 0) { m = &wk_more[i]; break; }
           if ((long)(wk_more[i].stamp - m->stamp) < 0) m = &wk_more[i];
         }
@@ -6003,10 +6073,16 @@ void MyMesh::wikiService() {
       m->pos = 0;
       snprintf(m->text, sizeof(m->text), "%s", text);
       n = wikiBatch(&bot_q[bot_q_n], m->text, &m->pos, budget);
-    } else if (pr == WK_DISAMBIG) {
-      snprintf(bot_q[bot_q_n], BOT_MSG_MAX + 1, "Several things match %.40s. Which one do you mean?", wk.term);
-      n = 1;
+      CtxPerson* cp = ctxPerson(wk.who);
+      if (cp->kind == CTX_WIKI) snprintf(cp->subject, sizeof(cp->subject), "%.*s", CTX_NAME_LEN - 1, title);
+    } else if (pr == WK_DISAMBIG && wikinetStart(wk.term, 1)) {
+      wk.mode = 1;   // a second request for the choices
+      wk.deadline_ms = futureMillis(8000UL);
+      return;
     }
+  }
+  if (n == 0) {   // '!more' says nothing about an article that was not used
+    for (int i = 0; i < wk_more_n; i++) if (wk_more[i].who == wk.who) wk_more[i].who = 0;
   }
   if (n == 0) {   // no answer: the normal hike bot reply
     for (int i = 0; i < wk.fb_n; i++) memcpy(bot_q[bot_q_n + i], wk.fb[i], BOT_MSG_MAX + 1);
@@ -6022,9 +6098,22 @@ void MyMesh::wikiService() {
 #endif
 }
 
+// "!2" after "which one?"
+bool MyMesh::wikiPick(uint16_t who, uint8_t ch, int num) {
+  for (int i = 0; i < 4; i++) {
+    WkChoice* c = &wk_choice[i];
+    if (c->who != who || num < 1 || num > c->n) continue;
+    if (millisHasNowPassed(c->expires_ms)) { c->who = 0; return false; }
+    if (!wikiStart(who, ch, c->title[num - 1], 0, c->q, 2)) return false;
+    c->who = 0;
+    return true;
+  }
+  return false;
+}
+
 // '!more' in the hike channel: the next sentences of the article this person asked about
 bool MyMesh::wikiMore(uint16_t who, uint8_t ch) {
-  for (int i = 0; i < 4; i++) {
+  for (int i = 0; i < wk_more_n; i++) {
     WkMore* m = &wk_more[i];
     if (m->who != who) continue;
     int n = wikiBatch(&bot_q[bot_q_n], m->text, &m->pos, wikiBudget(_prefs.node_name));
@@ -6782,6 +6871,7 @@ void MyMesh::handleChannelCommand(const char* text, uint32_t ts, int hops) {
   char reply[192];
   reply[0] = 0;
   from_channel = true;
+  cmd_to_all = to_all;      // 'beacon <secs>' spreads the first beacon out more for 'all'
   sleep_cmd_flag = false;   // startSleep() sets this if the command starts a sleep
   cmd_hops = hops;          // 'status' reports it
   list_pages_pending = 0;   // 'blockname list' sets this when it wants every page sent
@@ -6818,6 +6908,7 @@ void MyMesh::handleChannelCommand(const char* text, uint32_t ts, int hops) {
     handleCommand(0, buf, reply);   // (0 = no clock sync from channel messages)
   }
   from_channel = false;
+  cmd_to_all = false;
   cmd_hops = -1;
   bool started_sleep = sleep_cmd_flag;
   sleep_cmd_flag = false;
@@ -6877,9 +6968,214 @@ bool MyMesh::handleSleepCommands(uint32_t sender_timestamp, char* command, char*
   return handled;
 }
 
+// ---------------------- Beacon Mode ----------------------
+// Posts a chosen message to a chosen channel (#name or key) every N seconds, so a mapping app (e.g. MeshMapper) that
+// is out of zone and stuck in passive mode still has something to hear. Off after every boot; only the channel is saved to flash (/beacon_chan).
+// A beacon is only sent while the radio is awake: one that falls due during a sleep goes out right after the radio
+// wakes, and the interval restarts from there.
+
+// build and flood the beacon, the same way postChannel() does, but on the beacon channel
+bool MyMesh::postBeacon() {
+  if (!beacon_chan_set || beacon_msg[0] == 0) return false;
+  uint8_t temp[5 + CHAN_MSG_MAX + 40];
+  uint32_t ts = getRTCClock()->getCurrentTime();
+  memcpy(temp, &ts, 4);
+  temp[4] = 0;   // TXT_TYPE_PLAIN
+  int prefix_len = snprintf((char*)&temp[5], 40, "%s: ", _prefs.node_name);   // <sender>: <msg>
+  if (prefix_len > 39) prefix_len = 39;
+  int text_len = (int)strlen(beacon_msg);
+  if (prefix_len + text_len > CHAN_MSG_MAX) text_len = CHAN_MSG_MAX - prefix_len;
+  memcpy(&temp[5 + prefix_len], beacon_msg, text_len);
+  temp[5 + prefix_len + text_len] = 0;
+  mesh::Packet* pkt = createGroupDatagram(PAYLOAD_TYPE_GRP_TXT, beacon_chan, temp, 5 + prefix_len + text_len);
+  if (pkt == NULL) return false;
+  sendFloodScoped(default_scope, pkt, 0, _prefs.path_hash_mode + 1);
+  return true;
+}
+
+void MyMesh::beaconService() {
+  if (!beacon_on || sleeping) return;
+  if (!millisHasNowPassed(beacon_next_at)) return;
+  beacon_next_at = futureMillis((int)(beacon_interval_s * 1000UL));
+  if (postBeacon()) beacon_sent++;   // (no free packet buffer: this one is skipped)
+}
+
+// beacon <seconds> | beacon off | beacon status | beacon set <#name or key> | beacon send <message>
+bool MyMesh::handleBeaconCommand(char* command, char* reply) {
+  if (memcmp(command, "beacon", 6) != 0 || (command[6] != 0 && command[6] != ' ')) return false;
+  char* sub = command + 6;
+  while (*sub == ' ') sub++;
+
+  if (*sub == 0 || strcmp(sub, "status") == 0) {
+    char chn[40];
+    if (!beacon_chan_set) strcpy(chn, "no channel");
+    else if (beacon_is_name) snprintf(chn, sizeof(chn), "%s", beacon_name);
+    else snprintf(chn, sizeof(chn), "key, hash %02X", beacon_chan.hash[0]);   // never shows the key
+    char head[96];
+    int hl = snprintf(head, sizeof(head), "Beacon %s, every %lus, %s, sent %lu", beacon_on ? "on" : "off",
+                      (unsigned long)beacon_interval_s, chn, (unsigned long)beacon_sent);
+    if (hl >= (int)sizeof(head)) hl = (int)sizeof(head) - 1;
+    int max = CLI_REPLY_MAX;
+    if (from_channel) {   // over the channel "<node name>: " goes in front of the reply
+      int prefix = (int)strlen(_prefs.node_name) + 2;
+      if (prefix > 39) prefix = 39;
+      if (CHAN_MSG_MAX - prefix < max) max = CHAN_MSG_MAX - prefix;
+    }
+    const char* m = beacon_msg[0] ? beacon_msg : "(not set)";
+    int room = max - hl - 7;   // ". Msg: " + message must fit
+    if ((int)strlen(m) > room) {
+      snprintf(reply, CLI_REPLY_MAX + 1, "%s. Msg: %.*s...", head, room > 3 ? room - 3 : 0, m);
+    } else {
+      snprintf(reply, CLI_REPLY_MAX + 1, "%s. Msg: %s", head, m);
+    }
+    return true;
+  }
+
+  if (strcmp(sub, "off") == 0) {
+    bool was_on = beacon_on;
+    beacon_on = false;
+    strcpy(reply, was_on ? "OK - beacon off" : "OK - beacon already off");
+    return true;
+  }
+
+  if (memcmp(sub, "set", 3) == 0 && (sub[3] == 0 || sub[3] == ' ')) {   // beacon set <#name or key>
+    const char* a = sub + 3;
+    while (*a == ' ') a++;
+    uint8_t tmp[32];
+    int len = -1;
+    bool is_name = false;
+    char name[32];
+    name[0] = 0;
+    if (*a != 0) {
+      if (a[0] == '#') {
+        len = hashtagKey(a, tmp);
+        is_name = true;
+        snprintf(name, sizeof(name), "%s", a);
+      } else {
+        len = parseChanKey(a, tmp);   // hex or base64 key
+        if (len < 0 && strlen(a) <= 30) {   // not a key: take it as a #name typed without the '#'
+          name[0] = '#';
+          snprintf(&name[1], sizeof(name) - 1, "%s", a);
+          len = hashtagKey(name, tmp);
+          is_name = true;
+        }
+      }
+    }
+    if (len != 16 && len != 32) {
+      strcpy(reply, "Err - beacon set <#name or key>");
+      return true;
+    }
+    memset(&beacon_chan, 0, sizeof(beacon_chan));
+    memcpy(beacon_chan.secret, tmp, len);
+    mesh::Utils::sha256(beacon_chan.hash, sizeof(beacon_chan.hash), beacon_chan.secret, len);   // same as BaseChatMesh::addChannel()
+    beacon_chan_set = true;
+    beacon_key_len = (uint8_t)len;
+    beacon_is_name = is_name;
+    if (is_name) {
+      for (char* p = name; *p; p++) *p = (char)lowerc((unsigned char)*p);
+      memcpy(beacon_name, name, sizeof(beacon_name));
+      snprintf(reply, CLI_REPLY_MAX + 1, "OK - beacon channel %s", beacon_name);
+    } else {
+      beacon_name[0] = 0;
+      snprintf(reply, CLI_REPLY_MAX + 1, "OK - beacon channel key, hash %02X", beacon_chan.hash[0]);   // never repeats the key
+    }
+    saveBeaconChannel();
+    return true;
+  }
+
+  if (memcmp(sub, "send", 4) == 0 && (sub[4] == 0 || sub[4] == ' ')) {   // beacon send <message>
+    const char* a = sub + 4;
+    while (*a == ' ') a++;
+    if (*a == 0) {
+      strcpy(reply, "Err - beacon send <message>");
+    } else {
+      snprintf(beacon_msg, sizeof(beacon_msg), "%s", a);
+      strcpy(reply, "OK - beacon message set");
+    }
+    return true;
+  }
+
+  if (*sub >= '0' && *sub <= '9') {   // beacon <seconds>: set the interval and turn the beacon on
+    uint32_t v = 0;
+    int digits = 0;
+    const char* q = sub;
+    while (*q >= '0' && *q <= '9' && digits < 7) {
+      v = v * 10 + (uint32_t)(*q - '0');
+      q++;
+      digits++;
+    }
+    if (*q != 0 || v < BEACON_MIN_S || v > BEACON_MAX_S) {
+      snprintf(reply, CLI_REPLY_MAX + 1, "Err - interval must be %d..%d seconds", BEACON_MIN_S, BEACON_MAX_S);
+    } else {
+      beacon_interval_s = v;
+      if (!beacon_chan_set) {
+        strcpy(reply, "Err - interval saved, set a channel first: beacon set <#name or key>");
+      } else if (beacon_msg[0] == 0) {
+        strcpy(reply, "Err - interval saved, set a message first: beacon send <message>");
+      } else {
+        beacon_on = true;
+        // first beacon: 5..15 s, or 5..60 s for 'all' so repeaters enabled together don't all send at once
+        beacon_next_at = futureMillis(cmd_to_all ? getRNG()->nextInt(5000, 60001) : getRNG()->nextInt(5000, 15001));
+        snprintf(reply, CLI_REPLY_MAX + 1, "OK - beacon on, every %lus", (unsigned long)beacon_interval_s);
+      }
+    }
+    return true;
+  }
+
+  strcpy(reply, "Err - beacon <secs>|off|status|set <#name or key>|send <msg>");
+  return true;
+}
+
+void MyMesh::saveBeaconChannel() {   // /beacon_chan: key length, is-name flag, 32 bytes key, 32 bytes name
+  if (_fs == NULL || !beacon_chan_set) return;
+#if defined(NRF52_PLATFORM) || defined(STM32_PLATFORM)
+  _fs->remove(BEACON_FILE);
+  File f = _fs->open(BEACON_FILE, FILE_O_WRITE);
+#elif defined(RP2040_PLATFORM)
+  File f = _fs->open(BEACON_FILE, "w");
+#else
+  File f = _fs->open(BEACON_FILE, "w", true);
+#endif
+  if (f) {
+    uint8_t buf[66];
+    buf[0] = beacon_key_len;
+    buf[1] = beacon_is_name ? 1 : 0;
+    memcpy(&buf[2], beacon_chan.secret, 32);
+    memcpy(&buf[34], beacon_name, 32);
+    f.write(buf, sizeof(buf));
+    f.close();
+  }
+}
+
+void MyMesh::loadBeaconChannel() {
+  if (_fs == NULL || !_fs->exists(BEACON_FILE)) return;
+#if defined(RP2040_PLATFORM)
+  File f = _fs->open(BEACON_FILE, "r");
+#else
+  File f = _fs->open(BEACON_FILE);
+#endif
+  if (f) {
+    uint8_t buf[66];
+    int n = f.read(buf, sizeof(buf));
+    f.close();
+    if (n == 66 && (buf[0] == 16 || buf[0] == 32)) {
+      memset(&beacon_chan, 0, sizeof(beacon_chan));
+      memcpy(beacon_chan.secret, &buf[2], 32);
+      mesh::Utils::sha256(beacon_chan.hash, sizeof(beacon_chan.hash), beacon_chan.secret, buf[0]);
+      memcpy(beacon_name, &buf[34], 32);
+      beacon_name[31] = 0;
+      beacon_is_name = buf[1] != 0;
+      beacon_key_len = buf[0];
+      beacon_chan_set = true;
+    }
+  }
+}
+
 bool MyMesh::handleSleepCommandsInner(uint32_t sender_timestamp, char* command, char* reply) {
   size_t cl = strlen(command);
   while (cl > 0 && command[cl - 1] == ' ') command[--cl] = 0;   // trim trailing spaces
+
+  if (handleBeaconCommand(command, reply)) return true;   // Beacon Mode
 
   if (strcmp(command, "sleep cycle on") == 0) {
     if (cycle_active) {
@@ -7775,6 +8071,8 @@ void MyMesh::loop() {
   if (!sleeping) relayService();  // trail bot relay: collect the replies, then queue the results
   if (!sleeping) pollService();   // poll bot: start a due poll, wait for its answers, post the result
   if (!sleeping) convService();   // conversation bot: retries asked for later, a trailbot repeater's answer
+  beaconService();                // Beacon Mode (only sends while the radio is awake)
+  selfSample();
   wikiService();                  // hike bot: Wikipedia answers (and WiFi, which is switched off while the radio sleeps)
   if (!sleeping) sleepOffService();   // '!sleep cycle off <name>': send it when that repeater is awake
 

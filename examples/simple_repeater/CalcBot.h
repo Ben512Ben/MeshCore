@@ -651,6 +651,11 @@ static CALC_NOINLINE int calcMaths(const char* raw, bool strict, uint16_t who, c
 #define CALCU_AREA  4
 #define CALCU_VOL   5
 #define CALCU_TIME  6
+#define CALCU_PRES  7
+#define CALCU_FREQ  8
+#define CALCU_POWER 9
+#define CALCU_ENERGY 10
+#define CALCU_CHARGE 11
 
 struct CalcUnit { const char* names; const char* label; uint8_t dim; double f; };   // f = size in the base unit of its kind
 static const CalcUnit CALC_UNITS[] = {
@@ -681,7 +686,46 @@ static const CalcUnit CALC_UNITS[] = {
   {"ft2|sqft", "sq ft", CALCU_AREA, 0.09290304},
   {"l|lt|litre|litres|liter|liters", "L", CALCU_VOL, 1.0},
   {"ml|millilitre|millilitres|milliliter|milliliters", "mL", CALCU_VOL, 0.001},
-  {"gal|gallon|gallons", "US gal", CALCU_VOL, 3.785411784},
+  {"gal|gallon|gallons", "gal", CALCU_VOL, 4.54609},
+  {"usgal", "US gal", CALCU_VOL, 3.785411784},
+  {"cup|cups", "cups", CALCU_VOL, 0.25},
+  {"tbsp|tablespoon|tablespoons", "tbsp", CALCU_VOL, 0.02},
+  {"tsp|teaspoon|teaspoons", "tsp", CALCU_VOL, 0.005},
+  {"pint|pints", "pints", CALCU_VOL, 0.57},
+  {"nmi", "nmi", CALCU_LEN, 1852.0},
+  {"furlong|furlongs", "furlongs", CALCU_LEN, 201.168},
+  {"chain|chains", "chains", CALCU_LEN, 20.1168},
+  {"rod|rods", "rods", CALCU_LEN, 5.0292},
+  {"link|links", "links", CALCU_LEN, 0.201168},
+  {"fathom|fathoms", "fathoms", CALCU_LEN, 1.8288},
+  {"cable|cables", "cables", CALCU_LEN, 185.2},
+  {"league|leagues", "leagues", CALCU_LEN, 4828.032},
+  {"hand|hands", "hands", CALCU_LEN, 0.1016},
+  {"t|tonne|tonnes", "t", CALCU_MASS, 1000.0},
+  {"carat|carats", "carats", CALCU_MASS, 0.0002},
+  {"troyoz", "troy oz", CALCU_MASS, 0.0311034768},
+  {"cwt|hundredweight", "cwt", CALCU_MASS, 50.80234544},
+  {"week|weeks", "weeks", CALCU_TIME, 604800.0},
+  {"fortnight|fortnights", "fortnights", CALCU_TIME, 1209600.0},
+  {"pa|pascal|pascals", "Pa", CALCU_PRES, 1.0},
+  {"hpa", "hPa", CALCU_PRES, 100.0},
+  {"mbar|millibar|millibars", "mbar", CALCU_PRES, 100.0},
+  {"kpa", "kPa", CALCU_PRES, 1000.0},
+  {"bar|bars", "bar", CALCU_PRES, 100000.0},
+  {"psi", "psi", CALCU_PRES, 6894.757293},
+  {"atm", "atm", CALCU_PRES, 101325.0},
+  {"mmhg", "mmHg", CALCU_PRES, 133.322387},
+  {"hz|hertz", "Hz", CALCU_FREQ, 1.0},
+  {"khz", "kHz", CALCU_FREQ, 1e3},
+  {"mhz", "MHz", CALCU_FREQ, 1e6},
+  {"ghz", "GHz", CALCU_FREQ, 1e9},
+  {"w|watt|watts", "W", CALCU_POWER, 1.0},
+  {"mw|milliwatt|milliwatts", "mW", CALCU_POWER, 0.001},
+  {"kw|kilowatt|kilowatts", "kW", CALCU_POWER, 1000.0},
+  {"wh", "Wh", CALCU_ENERGY, 1.0},
+  {"kwh", "kWh", CALCU_ENERGY, 1000.0},
+  {"mah", "mAh", CALCU_CHARGE, 0.001},
+  {"ah", "Ah", CALCU_CHARGE, 1.0},
   {"floz", "US fl oz", CALCU_VOL, 0.0295735295625},
   {"s|sec|secs|second|seconds", "s", CALCU_TIME, 1.0},
   {"min|mins|minute|minutes", "min", CALCU_TIME, 60.0},
@@ -898,7 +942,7 @@ static CALC_NOINLINE int calcConvert(const char* raw, bool strict, char* out, in
 // the one entry point used by the bot channel and by calcchan
 // strict = calcchan: everything is meant for the calculator, so odd input gets "Err - ..." (but text with no digit is ignored)
 // returns 0 = not for the calculator, 1 = answer in out, 2 = error text in out
-static int calcAnswer(const char* raw, bool strict, uint16_t who, char* out, int osz) {
+static int calcAnswerBase(const char* raw, bool strict, uint16_t who, char* out, int osz) {
   int r = calcConvert(raw, strict, out, osz);
   if (r != 0) return r;
   return calcMaths(raw, strict, who, out, osz);
@@ -1004,3 +1048,181 @@ static int calcSlopeGrade(int tenths) {
 }
 
 #endif
+
+// ---------------------------------------------------------------------------------------------------------------
+// symbols, word problems, hiking sums and simple equations
+static char g_calc_last[40];        // the last result, for "now in miles"
+static uint32_t g_calc_count = 0;   // goes up with every answer
+
+static void calcRep(char* s, int cap, const char* from, const char* to) {
+  int fl = (int)strlen(from), tl = (int)strlen(to);
+  for (char* p = s; (p = strstr(p, from)) != NULL; p += tl) {
+    if ((int)strlen(s) - fl + tl >= cap) return;
+    memmove(p + tl, p + fl, strlen(p + fl) + 1);
+    memcpy(p, to, tl);
+  }
+}
+
+static void calcPre(const char* raw, char* s, int cap) {
+  int n = 0;
+  for (; raw[n] && n < cap - 1; n++) s[n] = (raw[n] >= 'A' && raw[n] <= 'Z') ? (char)(raw[n] + 32) : raw[n];
+  s[n] = 0;
+  static const char* const R[][2] = {
+    {"\xC3\x97", "*"}, {"\xC3\xB7", "/"}, {"\xE2\x88\x9A", " sqrt "}, {"\xC2\xB2", "^2"}, {"\xC2\xB3", "^3"}, {"\xCF\x80", " pi "},
+    {"\xE2\x80\x93", "-"}, {"\xE2\x80\x94", "-"}, {"\xE2\x88\x92", "-"}, {"**", "^"}, {"troy ounces", "troyoz"}, {"troy ounce", "troyoz"},
+    {"troy oz", "troyoz"}, {"nautical miles", "nmi"}, {"nautical mile", "nmi"}, {"us gallons", "usgal"}, {"us gallon", "usgal"},
+    {"us gal", "usgal"}, {"sq ft", "sqft"}, {"half of ", "0.5 * "}, {"$", ""}};
+  for (unsigned i = 0; i < sizeof(R) / sizeof(R[0]); i++) calcRep(s, cap, R[i][0], R[i][1]);
+}
+
+static int calcNums(const char* s, double* v, int max) {
+  int n = 0;
+  for (const char* p = s; *p && n < max; ) {
+    if ((*p >= '0' && *p <= '9') || (*p == '.' && p[1] >= '0' && p[1] <= '9')) {
+      char* e;
+      v[n++] = strtod(p, &e);
+      p = e;
+    } else p++;
+  }
+  return n;
+}
+
+static bool calcEval(const char* e, double* v) {
+  memset(&g_cp, 0, sizeof(g_cp));
+  g_cp.s = e;
+  *v = calcExpr();
+  calcSkip();
+  return !g_cp.err && g_cp.s[g_cp.pos] == 0 && calcOkNum(*v);
+}
+
+// "3x + 5 = 20": linear equations in x
+static bool calcSolve(const char* s, char* out, int osz) {
+  if (strncmp(s, "solve ", 6) == 0) s += 6;
+  const char* eq = strchr(s, '=');
+  if (!eq || !eq[1] || !strchr(s, 'x')) return false;
+  double f[3];
+  for (int k = 0; k < 3; k++) {
+    char e[200];
+    int n = 0;
+    e[n++] = '(';
+    for (const char* p = s; *p && n < 180; p++) {
+      if (*p == '=') { n += snprintf(e + n, sizeof(e) - n, ")-("); continue; }
+      if (*p == '?') continue;
+      if (*p == 'x') {
+        const char* b = p;
+        while (b > s && b[-1] == ' ') b--;
+        const char* a = p + 1;
+        while (*a == ' ') a++;
+        bool before = b > s && ((b[-1] >= '0' && b[-1] <= '9') || b[-1] == ')');
+        if (before && ((*a >= '0' && *a <= '9') || *a == '(')) { e[n++] = '*'; continue; }   // "3 x 4" is times
+        n += snprintf(e + n, sizeof(e) - n, "%s(%d)", before ? "*" : "", k);
+        continue;
+      }
+      e[n++] = *p;
+    }
+    e[n++] = ')';
+    e[n] = 0;
+    if (!calcEval(e, &f[k])) return false;
+  }
+  double slope = f[1] - f[0];
+  if (fabs(f[2] - 2 * f[1] + f[0]) > 1e-9) { snprintf(out, osz, "I can only solve simple (linear) equations, like 3x + 5 = 20."); return true; }
+  if (fabs(slope) < 1e-12) { snprintf(out, osz, "That equation has no single answer for x."); return true; }
+  char nb[40];
+  calcFmt(-f[0] / slope, 6, nb, sizeof(nb));
+  snprintf(out, osz, "x = %s", nb);
+  return true;
+}
+
+static bool calcExtras(const char* raw, char* out, int osz) {
+  static char s[220];
+  calcPre(raw, s, sizeof(s));
+  double v[4];
+  int n = calcNums(s, v, 4);
+  if (calcSolve(s, out, osz)) return true;
+  if (n < 1) return false;
+  char a[32], b[32];
+#define CFMT(x, d) calcFmt((x), 6, (d), sizeof(d))
+#define CHAS(w) (strstr(s, w) != NULL)
+  if (n >= 2 && CHAS("split ") && (CHAS(" between ") || CHAS(" by ") || CHAS(" among ") || CHAS(" ways")) && v[1] > 0) {
+    CFMT(v[0] / v[1], a); snprintf(out, osz, "%s each.", a); return true; }
+  if (n >= 2 && (CHAS("% off ") || CHAS("percent off "))) { CFMT(v[1] * (1 - v[0] / 100), a); CFMT(v[1] * v[0] / 100, b); snprintf(out, osz, "%s (you save %s).", a, b); return true; }
+  if (n >= 2 && CHAS("add ") && CHAS("% to ")) { CFMT(v[1] * (1 + v[0] / 100), a); snprintf(out, osz, "%s", a); return true; }
+  if (n >= 2 && (CHAS("add ") || CHAS("subtract ") || CHAS("multiply "))) {
+    double r; bool ok = true;
+    if (CHAS("add ") && (CHAS(" and ") || CHAS(" to "))) r = v[0] + v[1];
+    else if (CHAS("subtract ") && CHAS(" from ")) r = v[1] - v[0];
+    else if (CHAS("multiply ") && (CHAS(" by ") || CHAS(" and "))) r = v[0] * v[1];
+    else ok = false;
+    if (ok) { CFMT(r, a); snprintf(out, osz, "%s", a); return true; }
+  }
+  if (CHAS("water") && (CHAS("hour") || CHAS(" hr")) && (CHAS("how much") || CHAS("water for"))) {
+    double rate = (n >= 2 && v[1] >= 30) ? 1.0 : (n >= 2 && v[1] >= 25) ? 0.75 : 0.5;
+    CFMT(v[0] * rate, a);
+    snprintf(out, osz, "Carry about %s L (rough guide: more if it's hot, steep or you sweat a lot).", a); return true; }
+  if (CHAS("pack weight") && CHAS("kg")) { CFMT(v[0] * 0.1, a); CFMT(v[0] * 0.2, b);
+    snprintf(out, osz, "Rough guide: keep your pack around %s to %s kg.", a, b); return true; }
+  if (n >= 2 && CHAS("km") && (CHAS("how fast") || CHAS("pace")) && (CHAS(" in ") ) && (CHAS("hour") || CHAS("min") || CHAS(" hr"))) {
+    double h = CHAS("min") && !CHAS("hour") ? v[1] / 60 : v[1];
+    if (h > 0) { CFMT(v[0] / h, a); snprintf(out, osz, "About %s km/h.", a); return true; } }
+  if (n >= 2 && CHAS("how long") && CHAS(" at ") && (CHAS("km/h") || CHAS("kmh") || CHAS("kph")) && v[1] > 0) {
+    int m = (int)(v[0] / v[1] * 60 + 0.5);
+    snprintf(out, osz, "About %dh %dm.", m / 60, m % 60); return true; }
+  if (n >= 2 && CHAS("how far") && CHAS(" at ") && (CHAS("km/h") || CHAS("kmh") || CHAS("kph"))) {
+    CFMT(CHAS("min") ? v[0] * v[1] / 60 : v[0] * v[1], a); snprintf(out, osz, "About %s km.", a); return true; }
+  if (CHAS("dbm") && (CHAS(" to mw") || CHAS(" in mw") || CHAS(" to w"))) {
+    bool mw = CHAS("mw"); CFMT(pow(10, v[0] / 10) / (mw ? 1 : 1000), a); CFMT(v[0], b); snprintf(out, osz, "%s dBm = %s %s", b, a, mw ? "mW" : "W"); return true; }
+  if ((CHAS("to dbm") || CHAS("in dbm")) && v[0] > 0) {
+    double mw = CHAS("mw") || CHAS("milliwatt") ? v[0] : v[0] * 1000; CFMT(10 * log10(mw), a); snprintf(out, osz, "%s dBm", a); return true; }
+  if (n >= 2 && CHAS("mah") && CHAS("wh")) {
+    bool to_wh = strstr(s, "mah") < strstr(s, " wh");
+    if (v[1] > 0) { CFMT(to_wh ? v[0] * v[1] / 1000 : v[0] * 1000 / v[1], a); snprintf(out, osz, "%s %s", a, to_wh ? "Wh" : "mAh"); return true; } }
+  if (CHAS("mah") && (CHAS("to wh") || CHAS("in wh"))) { snprintf(out, osz, "I need the voltage too, like: 3000 mAh to Wh at 3.7V"); return true; }
+  if ((CHAS("l/100km") || CHAS("l/100 km")) && CHAS("km/l") && v[0] > 0) {
+    bool first = strstr(s, "l/100") < strstr(s, "km/l");
+    CFMT(100 / v[0], a); snprintf(out, osz, "%s %s", a, first ? "km/L" : "L/100km"); return true; }
+  if ((CHAS("slope") || CHAS("gradient")) && CHAS("degree") && (CHAS("% ") || CHAS("percent") || CHAS(" to "))) {
+    bool from_pct = CHAS("to degree") || CHAS("in degree");
+    CFMT(from_pct ? atan(v[0] / 100) * 57.2957795 : tan(v[0] / 57.2957795) * 100, a);
+    snprintf(out, osz, "%s%s", a, from_pct ? " degrees" : "%"); return true; }
+  if (CHAS("min/km") && (CHAS("km/h") || CHAS("kmh")) && v[0] > 0) {
+    bool to_pace = !(strstr(s, "min/km") < (CHAS("km/h") ? strstr(s, "km/h") : strstr(s, "kmh")));
+    if (to_pace) { int sec = (int)(3600 / v[0] + 0.5); snprintf(out, osz, "%d:%02d min/km", sec / 60, sec % 60); }
+    else { CFMT(60 / v[0], a); snprintf(out, osz, "%s km/h", a); }
+    return true; }
+  if (CHAS("wavelength") && CHAS("hz") && v[0] > 0) {
+    double hz = v[0] * (CHAS("ghz") ? 1e9 : CHAS("mhz") ? 1e6 : CHAS("khz") ? 1e3 : 1);
+    CFMT(299792458.0 / hz, a); snprintf(out, osz, "Wavelength %s m", a); return true; }
+#undef CFMT
+#undef CHAS
+  return false;
+}
+
+static void calcRemember(uint16_t who, const char* out) {
+  g_calc_count++;
+  g_calc_last[0] = 0;
+  const char* e = strrchr(out, '=');
+  if (!e) return;
+  e++;
+  while (*e == ' ') e++;
+  char* end;
+  double v = strtod(e, &end);
+  if (end == e) return;
+  calcAnsSet(who, v);
+  while (*end == ' ') end++;
+  if (!*end) { snprintf(g_calc_last, sizeof(g_calc_last), "ans"); return; }
+  snprintf(g_calc_last, sizeof(g_calc_last), "%.*s%s%s", (int)(end - e - 1), e, strlen(end) == 1 ? "" : " ",
+           strcmp(end, "US gal") == 0 ? "usgal" : end);
+}
+
+static int calcAnswer(const char* raw, bool strict, uint16_t who, char* out, int osz) {
+  if (calcExtras(raw, out, osz)) { calcRemember(who, out); return 1; }
+  static char s[CALC_BUF];
+  calcPre(raw, s, sizeof(s));
+  int r = calcAnswerBase(s, strict, who, out, osz);
+  if (r == 1) calcRemember(who, out);
+  else if (r == 2) {
+    int n = (int)strlen(out);
+    if (n + 36 < osz && n + 36 < 130) snprintf(out + n, osz - n, ". Try: 3*(4+2) or 10 km to miles");
+  }
+  return r;
+}

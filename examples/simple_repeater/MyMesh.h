@@ -91,6 +91,10 @@ struct NeighbourInfo {
 #define CHAN_KEY_FILE "/chan_key"
 #define CHAN_Q_MAX   6    // channel messages waiting to be posted
 #define CHAN_MSG_MAX 150  // max bytes of a channel message ("name: text")
+// Beacon Mode: a chosen message posted to a chosen channel at a chosen interval (off after every boot; the channel is saved)
+#define BEACON_MIN_S     1       // shortest interval: 1 second
+#define BEACON_MAX_S     86400   // longest interval: 24 h
+#define BEACON_FILE      "/beacon_chan"
 #define MAX_BLOCKNAME 20        // names in the 'blockname' list
 #define BLOCKNAME_LEN 32        // 31 characters + terminator
 #define NEIGHBOR_PER_PAGE 6    // most entries shown by one 'neighbors list' page (item 51)
@@ -348,6 +352,8 @@ class MyMesh : public mesh::Mesh, public CommonCLICallbacks {
   TrailFetch tfetch;
   // Wikipedia for the hike bot (WikiBot.h, WikiNet.h): only on the bot channel, only with a connection, after the hike bot had nothing
   struct WikiReq {
+    uint8_t mode;               // 0 search, 1 list of choices, 2 a chosen title
+    char q[160];                // the question, to pick the answering sentence
     uint8_t on;
     uint16_t who;
     uint8_t ch;
@@ -364,7 +370,17 @@ class MyMesh : public mesh::Mesh, public CommonCLICallbacks {
     int pos;
     char text[WK_TEXT_MAX + 1];
   };
-  WkMore wk_more[4];
+  WkMore* wk_more;              // 4 entries, in PSRAM
+  int wk_more_n;                // 4, or 0 if there was no memory
+  struct WkChoice {             // open "which one?" lists, answered with !1 to !5 (10 minutes)
+    uint16_t who;
+    uint8_t n;
+    unsigned long expires_ms;
+    char q[160];
+    char title[WK_CHOICES][WK_TITLE_MAX + 1];
+  };
+  WkChoice wk_choice[4];
+  bool wikiPick(uint16_t who, uint8_t ch, int num);
   bool wifi_on;                // '!wifi on|off' (kept in flash with the name and password)
   char wifi_ssid[33];
   char wifi_pass[65];
@@ -379,6 +395,7 @@ class MyMesh : public mesh::Mesh, public CommonCLICallbacks {
 
   int16_t cmd_hops;             // hops the channel command being run took to reach us (-1 = not from the channel)
   bool sleep_cmd_flag;          // set by startSleep(): the command being run started a sleep
+  bool cmd_to_all;              // true while a channel command addressed to 'all' is being run
   bool neighbor_alert_enabled;   // item 53: post 'New neighbour discovered' (RAM only, on after boot)
   bool disc_report_on;           // item 52: a channel 'discover neighbors' is waiting to post its follow-up
   uint8_t disc_heard, disc_new;  // item 52: answers heard / of them new neighbours, during that discover
@@ -564,8 +581,10 @@ class MyMesh : public mesh::Mesh, public CommonCLICallbacks {
   void convService();
   void convScheduleLater(uint16_t who, const CvIntent& in);
   void wikiService();
-  bool wikiStart(uint16_t who, uint8_t ch, const char* term, int fb_n);
+  bool wikiStart(uint16_t who, uint8_t ch, const char* term, int fb_n, const char* question = "", int mode = 0);
   bool wikiMore(uint16_t who, uint8_t ch);
+  unsigned long selfh_next_ms;  // hourly sample for the self questions
+  void selfSample();
   bool wifiCommand(const char* args);
   void wifiSaveLoad(bool save);
   void clockFix(const char* text, uint32_t ts);
@@ -595,6 +614,22 @@ class MyMesh : public mesh::Mesh, public CommonCLICallbacks {
   void chanEnqueue(const char* text, uint32_t gap_after_ms, bool is_report = false, bool is_relay = false);
   void chanDropReports();
   void chanService();
+  // Beacon Mode (off after every boot)
+  bool beacon_on;                       // sending is enabled
+  bool beacon_chan_set;                 // a channel has been set
+  bool beacon_is_name;                  // channel was given as a #name (false = a key: only its hash is ever shown)
+  uint32_t beacon_interval_s;           // seconds between beacons
+  char beacon_name[32];                 // the #name, lowercase (only when beacon_is_name)
+  mesh::GroupChannel beacon_chan;       // destination channel
+  char beacon_msg[CHAN_MSG_MAX + 1];    // outgoing text ("" = not set)
+  unsigned long beacon_next_at;         // millis() when the next beacon is due
+  uint32_t beacon_sent;                 // beacons sent since boot
+  uint8_t beacon_key_len;
+  bool postBeacon();
+  bool handleBeaconCommand(char* command, char* reply);
+  void beaconService();
+  void saveBeaconChannel();
+  void loadBeaconChannel();
   void dailyReport();
   void noteAutoBlock(const uint8_t* key, uint8_t len);
   void blockNoticeService();
@@ -739,7 +774,8 @@ public:
   // true while timed channel work is waiting (ESP32 only): the main loop must not light-sleep for up to 30 s then
   bool needsFastLoop() const {
 #if defined(ESP32)
-    return sleep_pending || ((chan_q_n > 0 || bot_q_n > 0 || relay_active || poll_cur >= 0 || wk.on || tfetch.on) && !sleeping);
+    return sleep_pending || ((chan_q_n > 0 || bot_q_n > 0 || relay_active || poll_cur >= 0 || wk.on || tfetch.on) && !sleeping)
+           || (beacon_on && !sleeping && millisHasNowPassed(beacon_next_at - 35000UL));   // a beacon is due within 35 s
 #else
     return false;
 #endif

@@ -58,7 +58,7 @@ struct HikeRelayCmd {
 
 enum {
   SELF_NONE = 0, SELF_MOOD, SELF_BATT, SELF_CHARGE, SELF_NEIGH, SELF_LONELY, SELF_BEST, SELF_TEMP,
-  SELF_UPTIME, SELF_TX, SELF_BUSY, SELF_TIRED, SELF_ACTIVITY, SELF_TOPICS
+  SELF_UPTIME, SELF_TX, SELF_BUSY, SELF_TIRED, SELF_ACTIVITY, SELF_CHANGES, SELF_CANT, SELF_TOPICS
 };
 
 static bool selfHas(const char* padded, const char* keys) {
@@ -68,6 +68,12 @@ static bool selfHas(const char* padded, const char* keys) {
 
 // what is the sentence asking the bot about itself? padded = " words like this " (lowercase, contractions expanded)
 static int selfTopic(const char* padded) {
+  if (selfHas(padded, "anyone new;any new neighbours;new neighbour;new neighbor;has anything changed;what has changed;what changed;neighbours changed;"
+                      "gone quiet;anyone missing"))
+    return SELF_CHANGES;
+  if (selfHas(padded, "is it raining there;is it raining where you are;is it cloudy;is it sunny there;is it sunny where you are;is it windy there;"
+                      "what can you see;can you see;can you hear me;can you smell;what does it look like where you are"))
+    return SELF_CANT;
   if (selfHas(padded, "power setting;tx power;transmit power;transmitting power;output power;how loud are you;how strong are you;"
                       "how strong is your signal;what power are you;how loud is your signal;how much power are you transmitting"))
     return SELF_TX;
@@ -220,7 +226,83 @@ static int selfAirPermille(const HikeSelf* s) { return s->uptime_s >= 600 ? (int
 
 // the answer for a topic. people / timers / reminders are what the bot is remembering (HikeBot.h counts them).
 // Returns false if there is nothing honest to say (then the normal chat answers).
-static bool selfAnswer(const HikeSelf* s, int topic, uint32_t seed, int people, int timers, int reminders, char* out, int osz) {
+// ---------------------------------------------------------------------------------------------------------------
+// a week of hourly samples (RAM only: starts again after a reboot)
+#define SELF_HIST   168
+#define SELF_HIST_N 16
+struct SelfSample {
+  int8_t pct;                  // -1 unknown
+  int8_t temp;                 // -128 unknown
+  uint16_t traffic;            // packets in the hour
+  uint8_t n;                   // neighbour ids kept
+  int16_t snr10;               // strongest neighbour, -32768 unknown
+  uint16_t id[SELF_HIST_N];
+};
+static SelfSample g_shist[SELF_HIST];
+static int g_shist_n = 0, g_shist_head = 0;
+static uint32_t g_shist_pk = 0;
+
+static void selfHistAdd(const HikeSelf* s, const uint16_t* ids, int nid) {
+  SelfSample* h = &g_shist[g_shist_head];
+  memset(h, 0, sizeof(*h));
+  h->pct = (int8_t)s->batt_pct;
+  h->temp = s->has_temp ? (int8_t)(s->temp_c > 127 ? 127 : s->temp_c < -127 ? -127 : s->temp_c) : (int8_t)-128;
+  uint32_t d = s->pk_total - g_shist_pk;
+  g_shist_pk = s->pk_total;
+  h->traffic = d > 65535 ? 65535 : (uint16_t)d;
+  h->snr10 = s->has_best ? (int16_t)s->best_snr10 : (int16_t)-32768;
+  h->n = (uint8_t)(nid > SELF_HIST_N ? SELF_HIST_N : nid);
+  for (int i = 0; i < h->n; i++) h->id[i] = ids[i];
+  g_shist_head = (g_shist_head + 1) % SELF_HIST;
+  if (g_shist_n < SELF_HIST) g_shist_n++;
+}
+static const SelfSample* selfAgo(int hours) {   // 0 = the latest sample
+  if (hours >= g_shist_n) return NULL;
+  return &g_shist[(g_shist_head - 1 - hours + 2 * SELF_HIST) % SELF_HIST];
+}
+static int selfUsual(bool temp, int* out) {   // average at this time of day on earlier days; returns the number of days used
+  long sum = 0;
+  int k = 0;
+  for (int h = 24; h < g_shist_n; h += 24) {
+    const SelfSample* x = selfAgo(h);
+    if (temp ? x->temp == -128 : x->pct < 0) continue;
+    sum += temp ? x->temp : x->pct;
+    k++;
+  }
+  if (k) *out = (int)(sum / k);
+  return k;
+}
+static bool selfIdIn(const SelfSample* x, uint16_t id) {
+  for (int i = 0; i < x->n; i++) if (x->id[i] == id) return true;
+  return false;
+}
+static void selfChanges(char* out, int osz) {
+  const SelfSample* now = selfAgo(0);
+  const SelfSample* then = selfAgo(24);
+  if (!now || !then) { snprintf(out, osz, "I need a day of history before I can spot changes."); return; }
+  int fresh = 0, gone = 0;
+  for (int i = 0; i < now->n; i++) if (!selfIdIn(then, now->id[i])) fresh++;
+  for (int i = 0; i < then->n; i++) if (!selfIdIn(now, then->id[i])) gone++;
+  int n = snprintf(out, osz, "Since this time yesterday: %d new neighbour%s, %d gone quiet.", fresh, fresh == 1 ? "" : "s", gone);
+  if (now->snr10 != -32768 && then->snr10 != -32768 && then->snr10 - now->snr10 >= 30 && n < osz)
+    n += snprintf(out + n, osz - n, " My strongest signal is weaker.");
+  uint32_t a = 0, b = 0;
+  for (int h = 0; h < 24; h++) if (selfAgo(h)) a += selfAgo(h)->traffic;
+  for (int h = 24; h < 48; h++) if (selfAgo(h)) b += selfAgo(h)->traffic;
+  if (g_shist_n >= 48 && n < osz)
+    snprintf(out + n, osz - n, " Traffic is %s.", a > b + b / 4 ? "busier than the day before" : a + a / 4 < b ? "quieter than the day before" : "about the same");
+}
+static void selfWhy(const HikeSelf* s, char* out, int osz) {
+  int n = snprintf(out, osz, "Going by my readings: ");
+  if (s->batt_pct >= 0 && s->batt_mv >= 1000 && n < osz) n += snprintf(out + n, osz - n, "battery %d%%%s, ", s->batt_pct,
+                                                 s->has_trend && s->trend_pct < 0 ? " and falling" : s->has_trend && s->trend_pct > 0 ? " and rising" : "");
+  if (s->neighbours >= 0 && n < osz) n += snprintf(out + n, osz - n, "%d neighbour%s in range, ", s->neighbours, s->neighbours == 1 ? "" : "s");
+  const SelfSample* h = selfAgo(0);
+  if (h && n < osz) n += snprintf(out + n, osz - n, "%u packets in the last hour.", (unsigned)h->traffic);
+  else if (n < osz) snprintf(out + n, osz - n, "not much traffic data yet.");
+}
+
+static bool selfAnswerBase(const HikeSelf* s, int topic, uint32_t seed, int people, int timers, int reminders, char* out, int osz) {
   if (!s || !s->have || topic <= SELF_NONE) return false;
   char a[120], b[120], c[120];
   a[0] = b[0] = c[0] = 0;
@@ -370,6 +452,24 @@ static bool selfAnswer(const HikeSelf* s, int topic, uint32_t seed, int people, 
   return false;
 }
 
+static bool selfAnswer(const HikeSelf* s, int topic, uint32_t seed, int people, int timers, int reminders, char* out, int osz) {
+  if (!s || !s->have || topic <= SELF_NONE) return false;
+  if (topic == SELF_CHANGES) { selfChanges(out, osz); return true; }
+  if (topic == SELF_CANT) { snprintf(out, osz, "I can't tell. I've no eyes, ears or nose up here, just radio and a few sensor readings."); return true; }
+  if (!selfAnswerBase(s, topic, seed, people, timers, reminders, out, osz)) return false;
+  int n = (int)strlen(out), usual = 0;
+  if ((topic == SELF_BATT || topic == SELF_MOOD) && s->batt_pct >= 0 && selfUsual(false, &usual) && usual - s->batt_pct >= 8 && n < osz)
+    n += snprintf(out + n, osz - n, "~That's lower than usual for this time of day.");
+  if (topic == SELF_TEMP && s->has_temp && selfUsual(true, &usual) && n < osz)
+    n += snprintf(out + n, osz - n, "~%s", s->temp_c - usual >= 4 ? "Warmer than usual for this time of day." :
+                  usual - s->temp_c >= 4 ? "Cooler than usual for this time of day." : "About normal for this time of day.");
+  if (topic == SELF_BATT && s->batt_pct >= 0 && selfAgo(24) && selfAgo(24)->pct > s->batt_pct && n < osz) {
+    int days = s->batt_pct / (selfAgo(24)->pct - s->batt_pct);
+    snprintf(out + n, osz - n, "~At the last day's rate, roughly %d day%s left, but that's a guess.", days, days == 1 ? "" : "s");
+  }
+  return true;
+}
+
 // ---------------------------------------------------------------------------------------------------------------
 // what the bot is, and what it can do
 
@@ -492,7 +592,7 @@ static bool aboutAnswer(int topic, const HikeRelayCmd* rc, int rc_n, uint32_t se
       return true;
     case ABOUT_CAN: {
       int n = snprintf(out, osz, "I help with trails and towns (try !trails), walk ideas, hike timers and when to start to beat sunset.~"
-                                 "I also know wildlife, sun and moon times, meteors, reminders, a calculator, and !test for a signal check.");
+                                 "I also know wildlife, sun and moon times, reminders, sums and units, Wikipedia (!more), follow-ups, and !test for a signal check.");
       if (shown > 0 && n < osz - 8) {
         n += snprintf(out + n, osz - n, "~I can also ask other repeaters: %s%s.", list, total > shown ? " and more" : "");
       }

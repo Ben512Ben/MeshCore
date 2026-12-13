@@ -6,7 +6,8 @@
 // "who is Seneca?", "what is a black hole?") and the repeater has an internet connection, the question goes to Wikipedia:
 //
 //   wkTerm        question -> search term ("what is a black hole?" -> "black hole"). 0 = not a factual question.
-//   wkBlocked     adult / unsuitable subjects: asked about or found in the article -> the normal hike bot reply is used
+//   wkQType       what kind of fact was asked (who, when, how tall ...)
+//   wkBestFirst   moves the sentence that answers it to the front (false = no sentence does)
 //   wkParse       the MediaWiki API answer -> article title and the plain text of its introduction
 //   wkTake        the first sentence(s) that fit, ending with " (Wiki)"; the rest is kept for "!more"
 //
@@ -16,10 +17,12 @@
 #include <stddef.h>
 #include <string.h>
 #include <stdio.h>
+#include "PsBuf.h"
 
 #define WK_TERM_MAX    80
 #define WK_TITLE_MAX   80
-#define WK_TEXT_MAX    900     // introduction text kept (about 7 channel messages)
+#define WK_TEXT_MAX    8000    // the whole introduction
+#define WK_CHOICES     5
 #define WK_TAG         " (Wiki)"
 
 enum { WK_NOTFOUND = 0, WK_OK = 1, WK_DISAMBIG = 2, WK_BAD = 3 };
@@ -174,41 +177,9 @@ static inline int wkTerm(const char* q, char* term, int cap) {
 }
 
 // ---------------------------------------------------------------------------------------------------------------
-// the filter: adult and unsuitable subjects (a trail channel). The list is whole words, or word starts for the stems.
-static inline bool wkHasStem(const char* s, const char* stem) {   // a word that starts with stem
-  for (const char* p = s; (p = strstr(p, stem)) != NULL; p++) {
-    if (p == s || !wkIsAlnum(p[-1])) return true;
-  }
-  return false;
-}
-
-static inline bool wkUnsuitableText(const char* lower) {
-  static const char* const words[] = {"sex", "sexy", "anal", "oral", "gore", "nude", "nudes", "naked", "rape", "rapes", "raped", "incest", "porn", "xxx", "cum", "semen", "fetish", "kink", "orgy", "milf", "dildo", "boob", "boobs", "tits", "cock", "dick", "pussy", "slut", "whore", "hooker", "rapist", "suicide", "suicidal", NULL};
-  static const char* const stems[] = {"pornogra", "erotic", "masturbat", "orgasm", "genital", "penis", "vagina", "vulva", "prostitut", "paedophil", "pedophil", "bestial", "necrophil", "hentai", "bdsm", "sadomasoch", "sexual", "sexuality", "strip club", "stripper", "self-harm", "self harm", "child abuse", "child sex", "snuff", "decapitat", "beheading", "dismember", NULL};
-  for (int i = 0; words[i]; i++) {
-    if (wkWordIn(lower, words[i])) return true;
-  }
-  for (int i = 0; stems[i]; i++) {
-    if (wkHasStem(lower, stems[i])) return true;
-  }
-  return false;
-}
-
-// term and the start of the text are both checked
-static inline bool wkBlocked(const char* term, const char* text) {
-  char b[480];
-  int n = 0;
-  for (const char* p = term; *p && n < 120; p++) b[n++] = wkLc(*p);
-  b[n++] = ' ';
-  for (const char* p = text; p && *p && n < (int)sizeof(b) - 1; p++) b[n++] = wkLc(*p);
-  b[n] = 0;
-  return wkUnsuitableText(b);
-}
-
-// ---------------------------------------------------------------------------------------------------------------
 // the API answer. The request (WikiNet.h) is
 //   /w/api.php?action=query&format=json&formatversion=2&redirects=1&generator=search&gsrsearch=<term>&gsrlimit=1
-//     &prop=extracts&exintro=1&explaintext=1&exsentences=6
+//     &prop=extracts&exintro=1&explaintext=1&(no length limit: the whole introduction)
 // and gives {"query":{"pages":[{"pageid":1,"title":"Spain","index":1,"extract":"Spain is a country ..."}]}}
 
 // decode the JSON string that starts just after an opening quote. Returns the bytes written (out is NUL terminated); *end is the
@@ -283,6 +254,11 @@ static inline const char* wkFindKey(const char* json, const char* key) {   // th
   return p ? p + strlen(pat) : NULL;
 }
 
+static inline bool wkHasStem(const char* s, const char* stem) {   // a word that starts with stem
+  for (const char* p = s; (p = strstr(p, stem)) != NULL; p++) if (p == s || !wkIsAlnum(p[-1])) return true;
+  return false;
+}
+
 // the title must share a word with what was asked: the search engine always returns something
 static inline bool wkTitleMatches(const char* term, const char* title) {
   char t[WK_TERM_MAX + 2], ti[WK_TITLE_MAX + 2];
@@ -317,7 +293,8 @@ static inline bool wkTitleMatches(const char* term, const char* title) {
 }
 
 // Fills title and text (the introduction, whitespace tidied, long bracketed asides removed). Returns WK_*.
-static inline int wkParse(const char* json, const char* term, char* title, int tcap, char* text, int xcap) {
+static inline int wkParse(const char* json, const char* term, char* title, int tcap, char* text, int xcap,
+                          bool keep_asides = false, bool exact = false) {
   title[0] = 0;
   text[0] = 0;
   if (json == NULL || strstr(json, "\"pages\"") == NULL) return WK_NOTFOUND;
@@ -326,11 +303,13 @@ static inline int wkParse(const char* json, const char* term, char* title, int t
   if (tp == NULL || xp == NULL) return WK_NOTFOUND;
   const char* e;
   wkJsonString(tp, title, tcap, &e);
-  static char raw[WK_TEXT_MAX * 2 + 16];
-  wkJsonString(xp, raw, sizeof(raw), &e);
+  static char* raw = NULL;
+  if (!raw) raw = (char*)psBuf(WK_TEXT_MAX + 1500);
+  if (!raw) return WK_BAD;
+  wkJsonString(xp, raw, WK_TEXT_MAX + 1500, &e);
   if (e == NULL && strlen(raw) < 20) return WK_BAD;   // cut off mid-string
   if (raw[0] == 0) return WK_NOTFOUND;
-  if (!wkTitleMatches(term, title)) return WK_NOTFOUND;
+  if (!exact && !wkTitleMatches(term, title)) return WK_NOTFOUND;
   // a disambiguation page: "Seneca may refer to:" / "... most commonly refers to"
   {
     char lo[200];
@@ -360,7 +339,7 @@ static inline int wkParse(const char* json, const char* term, char* title, int t
     text[n++] = c;
     if (c == ')' && depth > 0) {
       depth--;
-      if (depth == 0 && n - start >= 10) {   // drop it, and the space before it
+      if (depth == 0 && n - start >= 10 && !keep_asides) {   // drop it, and the space before it
         n = start;
         while (n > 0 && text[n - 1] == ' ') n--;
         sp = false;
@@ -440,4 +419,140 @@ static inline int wkTake(const char* text, int* pos, int budget, char* out, int 
   }
   strcat(out, WK_TAG);
   return (int)strlen(out);
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// answering the question that was asked
+enum { WQ_GENERAL = 0, WQ_MAKER, WQ_WHEN, WQ_HEIGHT, WQ_LENGTH, WQ_POP, WQ_WHERE, WQ_CAPITAL };
+
+static inline bool wkAnyIn(const char* lower, const char* list) {   // any ';' separated substring
+  char w[32];
+  while (*list) {
+    int n = 0;
+    while (*list && *list != ';') { if (n < 31) w[n++] = *list; list++; }
+    if (*list) list++;
+    w[n] = 0;
+    if (n && strstr(lower, w)) return true;
+  }
+  return false;
+}
+
+static inline int wkQType(const char* question) {
+  char q[200];
+  int n = 0;
+  for (const char* p = question; *p && n < 199; p++) q[n++] = wkLc(*p);
+  q[n] = 0;
+  if (wkAnyIn(q, "who invented;who discovered;who wrote;who painted;who built;who designed;who created;who made;who founded")) return WQ_MAKER;
+  if (wkAnyIn(q, "when was;when did;when is;when were;what year;how old")) return WQ_WHEN;
+  if (wkAnyIn(q, "how tall;how high;height of;elevation")) return WQ_HEIGHT;
+  if (wkAnyIn(q, "how long is;how long are;length of")) return WQ_LENGTH;
+  if (wkAnyIn(q, "population;how many people")) return WQ_POP;
+  if (wkAnyIn(q, "capital of")) return WQ_CAPITAL;
+  if (wkAnyIn(q, "where is;where are;where was;wheres")) return WQ_WHERE;
+  return WQ_GENERAL;
+}
+
+static inline bool wkHasMeasure(const char* s) {   // a number followed closely by a length unit
+  for (const char* p = s; *p; p++) {
+    if (*p < '0' || *p > '9') continue;
+    const char* q = p + 1;
+    while ((*q >= '0' && *q <= '9') || *q == ',' || *q == '.') q++;
+    while (*q == ' ' || (unsigned char)*q >= 0x80) q++;
+    if (strncmp(q, "m ", 2) == 0 || strncmp(q, "m)", 2) == 0 || strncmp(q, "m,", 2) == 0 || strncmp(q, "m.", 2) == 0 ||
+        strncmp(q, "km", 2) == 0 || strncmp(q, "metre", 5) == 0 || strncmp(q, "meter", 5) == 0 || strncmp(q, "ft", 2) == 0 ||
+        strncmp(q, "feet", 4) == 0 || strncmp(q, "mi", 2) == 0 || strncmp(q, "kilomet", 7) == 0) return true;
+  }
+  return false;
+}
+static inline bool wkHasDigits(const char* s, int want) {
+  int run = 0;
+  for (; *s; s++) {
+    if (*s >= '0' && *s <= '9') { if (++run >= want) return true; }
+    else run = 0;
+  }
+  return false;
+}
+
+static inline int wkScore(const char* lo, int type, const char* question) {
+  switch (type) {
+    case WQ_MAKER: {
+      int sc = 0;
+      if (wkAnyIn(lo, "invent;discover;written;wrote;paint;design;built;creat;develop;patent;found;credited")) sc += 2;
+      if (strstr(lo, " by ") || strstr(lo, "credited")) sc += 2;
+      return sc >= 4 ? sc : 0;
+    }
+    case WQ_WHEN: {
+      if (!wkHasDigits(lo, 3)) return 0;
+      char q[200];
+      int n = 0;
+      for (const char* p = question; *p && n < 199; p++) q[n++] = wkLc(*p);
+      q[n] = 0;
+      static const char* const ev[][2] = {{"born", "born;("}, {"die", "died;death;\xE2\x80\x93"}, {"built", "built;complet;construct;opened"},
+                                          {"found", "found;establish"}, {"invent", "invent;patent"}, {"discover", "discover"}};
+      for (int i = 0; i < 6; i++) if (strstr(q, ev[i][0])) return wkAnyIn(lo, ev[i][1]) ? 4 : 0;
+      return wkAnyIn(lo, "born;died;built;complet;opened;found;establish;invent;discover;first;released;began") ? 3 : 0;
+    }
+    case WQ_HEIGHT: return wkHasMeasure(lo) && wkAnyIn(lo, "tall;height;elevation;high;summit;peak;above sea") ? 4 : 0;
+    case WQ_LENGTH: return wkHasMeasure(lo) && wkAnyIn(lo, "long;length;stretch;runs;flows") ? 4 : 0;
+    case WQ_POP: return wkHasDigits(lo, 1) && wkAnyIn(lo, "population;inhabitants;residents;million people;home to") ? 4 : 0;
+    case WQ_CAPITAL: return strstr(lo, "capital") ? 4 : 0;
+    case WQ_WHERE: return wkAnyIn(lo, "located;situated; is in ; in the ;lies ; is a ") ? (wkAnyIn(lo, "located;situated;lies ") ? 4 : 3) : 0;
+  }
+  return 0;
+}
+
+// Reorders text so the best answering sentence comes first. false = no sentence answers a specific question.
+static inline bool wkBestFirst(char* text, int type, const char* question) {
+  if (type == WQ_GENERAL) return true;
+  int len = (int)strlen(text), a = 0, best = 0, ba = 0, bb = 0;
+  for (int i = 0; i < len; i++) {
+    if (!wkSentenceEnd(text, i, len) && i != len - 1) continue;
+    char lo[600];
+    int n = 0;
+    for (int k = a; k <= i && n < 599; k++) lo[n++] = wkLc(text[k]);
+    lo[n] = 0;
+    int sc = wkScore(lo, type, question);
+    if (sc > best) { best = sc; ba = a; bb = i + 1; }
+    a = i + 1;
+    while (a < len && text[a] == ' ') a++;
+    i = a - 1;
+  }
+  if (best == 0) return false;
+  if (ba > 0) {   // rotate [0, bb) so the chosen sentence leads
+    static char* tmp = NULL;
+    if (!tmp) tmp = (char*)psBuf(WK_TEXT_MAX + 2);
+    if (!tmp) return true;   // no room to reorder: the article is sent from its start
+    int sl = bb - ba, head = ba;
+    while (head > 0 && text[head - 1] == ' ') head--;
+    int n = 0;
+    memcpy(tmp, text + ba, (size_t)sl); n = sl;
+    tmp[n++] = ' ';
+    memcpy(tmp + n, text, (size_t)head); n += head;
+    snprintf(tmp + n, WK_TEXT_MAX + 2 - n, "%s", text + bb);
+    snprintf(text, len + 2 > WK_TEXT_MAX ? WK_TEXT_MAX : len + 2, "%s", tmp);
+  }
+  return true;
+}
+
+// the titles of a search answer, for "which one do you mean?". Returns how many (up to WK_CHOICES).
+static inline int wkTitles(const char* json, const char* term, char titles[][WK_TITLE_MAX + 1]) {
+  int n = 0;
+  const char* p = json;
+  while (n < WK_CHOICES && p && (p = strstr(p, "\"title\":\"")) != NULL) {
+    p += 9;
+    const char* e;
+    char t[WK_TITLE_MAX + 1];
+    wkJsonString(p, t, sizeof(t), &e);
+    if (!e) break;
+    p = e;
+    char a[WK_TITLE_MAX + 1], b[WK_TERM_MAX + 1];
+    int i;
+    for (i = 0; t[i]; i++) a[i] = wkLc(t[i]);
+    a[i] = 0;
+    for (i = 0; term[i] && i < WK_TERM_MAX; i++) b[i] = wkLc(term[i]);
+    b[i] = 0;
+    if (strcmp(a, b) == 0 || strstr(a, "disambiguation")) continue;
+    memcpy(titles[n++], t, sizeof(t));
+  }
+  return n;
 }

@@ -30,6 +30,7 @@
  * Every message is at most the budget (134 minus the "<node name>: " prefix) and never starts with '!'.
  */
 
+#include "BotContext.h"
 #include "WikiBot.h"   // general questions the hike bot has no answer for can go to Wikipedia (pure functions; the lookup itself is in MyMesh.cpp)
 #include <stdio.h>
 #include <stdint.h>
@@ -89,6 +90,8 @@ struct HikeCtx {
   bool wiki_ok;         // the host can look things up on Wikipedia right now (connected, bot channel, not busy)
   mutable bool wants_wiki;      // OUT: nothing in the bot answered a general question: the host may ask Wikipedia (the chat reply is still written, as the fallback)
   mutable char wiki_term[WK_TERM_MAX + 1];   // OUT: what to look up
+  mutable char wiki_q[160];      // OUT: the question, after follow-ups are filled in
+  mutable bool wiki_more;        // OUT: "tell me more" about the last article
 };
 
 // ---------------------------------------------------------------------------------------------------------------
@@ -1291,7 +1294,7 @@ static HB_NOINLINE void hbExplainElapsed(HbCtx* H, int elapsed, int t, bool from
   static const char* const praise[] = {"Great work", "Nice one", "Well done"};
   const char* pr = praise[(H->c->seed >> 5) % 3];
   if (t == HT_OFFTRAIL) {
-    hbMsg(&H->o, "%s, that took %s on your off-trail hike%s. I have no listed time to compare it with.", pr, e,
+    hbMsg(&H->o, "%s! %s for your off-trail hike%s. No listed time to compare it with.", pr, e,
           from_clock ? " (breaks included)" : "");
     return;
   }
@@ -1320,8 +1323,8 @@ static HB_NOINLINE void hbExplainElapsed(HbCtx* H, int elapsed, int t, bool from
       snprintf(cmp, sizeof(cmp), "in line with the %s listed", inf.ft);
     }
   }
-  if (cmp[0]) hbMsg(&H->o, "%s, that took %s on %s: %s.", pr, e, TRAILS[t].name, cmp);
-  else hbMsg(&H->o, "%s, that took %s on %s.", pr, e, TRAILS[t].name);
+  if (cmp[0]) hbMsg(&H->o, "%s! %s in %s, %s.", pr, TRAILS[t].name, e, cmp);
+  else hbMsg(&H->o, "%s! %s in %s.", pr, TRAILS[t].name, e);
   // speed
   if (inf.dist100 >= 50 && elapsed >= 5) {
     int kmh100 = inf.dist100 * 60 / elapsed;
@@ -2749,6 +2752,12 @@ static HB_NOINLINE int hbRemindChat(HbCtx* H, const char* src, uint16_t id) {
 // Returns the number of messages, or 0 if the sentence is not for the calculator.
 static HB_NOINLINE int hbCalcChat(HbCtx* H, const char* text, uint16_t id) {
   CalcHike hk;
+  static char ex[BOT_MSG_MAX];
+  if (!hbHas(H->padded, "sunset;dark") && calcExtras(text, ex, sizeof(ex))) {
+    calcRemember(id, ex);
+    hbMsg(&H->o, "%s", ex);
+    return H->o.n;
+  }
   if (calcHikeParse(text, &hk)) {
     bool timeq = hbHas(H->padded, "how long;how many hours;how many hrs;how many minutes;how many mins;how much time;will it take;would it take;"
                                   "does it take;take me;estimate;naismith;time for;how fast;eta");
@@ -2810,6 +2819,17 @@ static HB_NOINLINE int hbCalcChat(HbCtx* H, const char* text, uint16_t id) {
       hbMsg(&H->o, "The listed grade also counts steps and surface, so check the park page for the track.");
       return H->o.n;
     }
+  }
+  if (H->clk.ok && calcHikeParse(text, &hk) && hbHas(H->padded, "pace;how fast") && hbHas(H->padded, "sunset;dark")) {
+    int left = H->clk.set - H->clk.mins;
+    if (left <= 0) hbMsg(&H->o, "The sun has already set. Carry a torch and don't rush.");
+    else {
+      char v[16], d[16];
+      calcFmt(hk.dist_km * 60.0 / left, 2, v, sizeof(v));
+      calcFmt(hk.dist_km, 4, d, sizeof(d));
+      hbMsg(&H->o, "To finish %skm before sunset you need about %s km/h (rough guide, allow for climbs and rests).", d, v);
+    }
+    return H->o.n;
   }
   static char ans[BOT_MSG_MAX];
   int r = calcAnswer(text, false, id, ans, sizeof(ans));
@@ -3088,7 +3108,7 @@ static HB_NOINLINE int hbSelfChat(HbCtx* H) {
   return 0;
 }
 
-static HB_NOINLINE int hikebotReply(const HikeCtx* c, const char* text, char out[][BOT_MSG_MAX + 1]) {
+static HB_NOINLINE int hikebotCore(const HikeCtx* c, const char* text, char out[][BOT_MSG_MAX + 1]) {
   if (!g_hike_ready) {
     memset(g_hike_cyc, 255, sizeof(g_hike_cyc));
     memset(g_hike_people, 0, sizeof(g_hike_people));
@@ -3523,4 +3543,122 @@ static HB_NOINLINE int hikebotReply(const HikeCtx* c, const char* text, char out
   // by the host; the chat reply below is then only the fallback, used when there is no answer.
   if (c->wiki_ok && wkTerm(text, c->wiki_term, sizeof(c->wiki_term))) c->wants_wiki = true;
   return hbChat(&H, text);
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// the entry point: follow-ups and memory around hikebotCore
+static const char* hbAnimalIn(const char* s) {
+  static const char* const a[] = {"koala", "kangaroo", "wallaby", "platypus", "echidna", "snake", "kookaburra", "lyrebird", "glow worm", "possum", "goanna", "frog"};
+  for (unsigned i = 0; i < sizeof(a) / sizeof(a[0]); i++) if (strstr(s, a[i])) return a[i];
+  return NULL;
+}
+
+static HB_NOINLINE int hikebotReply(const HikeCtx* c, const char* text, char out[][BOT_MSG_MAX + 1]) {
+  c->wiki_q[0] = 0;
+  c->wiki_more = false;
+  if (c->test_only || c->calc_only) return hikebotCore(c, text, out);
+
+  static char norm[CHAT_WORK_MAX], padded[CHAT_WORK_MAX + 4], msg[CTX_Q_LEN];
+  chatNorm(text, norm, sizeof(norm));
+  snprintf(padded, sizeof(padded), " %s ", norm);
+  char name[CHAT_NAME_MAX + 8];
+  chatCleanName(c->sender, c->slen, name);
+  uint16_t id = chatHash(name, (int)strlen(name));
+  uint32_t now = c->self.have ? c->self.uptime_s : c->now_utc;
+  CtxPerson* p = ctxPerson(id);
+  if (now - p->seen_at > CTX_SURE_S) p->asked = 0;
+  p->seen_at = now;
+  if (hbSafetyWins(padded, false)) { p->pending[0] = 0; return hikebotCore(c, text, out); }
+
+  HbOut o;
+  o.out = out;
+  o.n = 0;
+  int prefix = (int)strlen(c->node_name) + 2;
+  o.budget = BOT_MSG_MAX - (prefix > 39 ? 39 : prefix);
+
+  static char r[CTX_Q_LEN];
+  int how = ctxResolve(p, norm, now, r, sizeof(r));
+  if (how == CTXR_REPLY) { hbMsg(&o, "%s", r); return o.n; }
+  if (how == CTXR_WIKI_MORE) c->wiki_more = true;
+  if (how == CTXR_SELF_WHY && c->self.have) {
+    static char why[200];
+    selfWhy(&c->self, why, sizeof(why));
+    hbParts(&o, why);
+    p->topic_at = now;
+    return o.n;
+  }
+  const char* use = how == CTXR_REWRITTEN ? r : text;
+  snprintf(msg, sizeof(msg), "%s", how == CTXR_REWRITTEN ? r : norm);
+
+  if (ctxLearn(p, msg)) { hbMsg(&o, "I'm glad you're better, %s.", name); return o.n; }
+  if (ctxAny(msg, "what do you remember about me;what do you know about me")) {
+    char list[220] = "";
+    int l = 0;
+    for (int i = 0; i < CTX_FACTS && l < (int)sizeof(list) - 1; i++)
+      if (p->fact[i].kind) l += snprintf(list + l, sizeof(list) - l, "%s%s", l ? ", " : "", p->fact[i].t);
+    if (list[0]) hbMsg(&o, "From what you've told me: %s.", list);
+    else hbMsg(&o, "Not much yet. Tell me about your walks.");
+    return o.n;
+  }
+
+  uint32_t calc_before = g_calc_count;
+  HikePerson* P = g_hike_ready ? hikePersonFor(id, c->now_utc) : NULL;
+  int before = P ? P->last_trail : HT_NONE;
+  int n = hikebotCore(c, use, out);
+  P = hikePersonFor(id, c->now_utc);
+
+  // what are we talking about now?
+  static char low[CHAT_WORK_MAX], tn[CTX_NAME_LEN];
+  chatNorm(use, low, sizeof(low));
+  const char* animal = hbAnimalIn(low);
+  bool trail = false;
+  if (P->last_trail >= 0) {
+    chatNorm(TRAILS[P->last_trail].name, tn, sizeof(tn));
+    static const char* const tails[] = {" circuit", " walk", " track", " trail"};   // people say "Twin Falls"
+    for (int i = 0; i < 4; i++) {
+      int a = (int)strlen(tn), b = (int)strlen(tails[i]);
+      if (a > b && strcmp(tn + a - b, tails[i]) == 0) tn[a - b] = 0;
+    }
+    trail = P->last_trail != before || strstr(low, tn) != NULL;
+  }
+  if (!trail && animal) {   // a trail named beside an animal
+    for (unsigned t = 0; t < sizeof(TRAILS) / sizeof(TRAILS[0]); t++) {
+      static char nm[CTX_NAME_LEN];
+      chatNorm(TRAILS[t].name, nm, sizeof(nm));
+      char* cut = strstr(nm, " circuit");
+      if (!cut) cut = strstr(nm, " walk");
+      if (!cut) cut = strstr(nm, " track");
+      if (cut) *cut = 0;
+      if (strlen(nm) > 5 && ctxFind(low, nm)) { snprintf(tn, sizeof(tn), "%s", nm); trail = true; break; }
+    }
+  }
+  bool looked_up = c->wants_wiki;
+  if (!c->wants_wiki && how == CTXR_REWRITTEN && p->kind == CTX_WIKI && c->wiki_ok && wkTerm(use, c->wiki_term, sizeof(c->wiki_term))) {
+    c->wants_wiki = true;   // a follow-up about an article goes back to Wikipedia, the reply above is the fallback
+    looked_up = true;
+  }
+  if (looked_up) {
+    snprintf(c->wiki_q, sizeof(c->wiki_q), "%s", low);
+    ctxSetTopic(p, CTX_WIKI, c->wiki_term, now);
+  } else if (g_calc_count != calc_before && g_calc_last[0]) {
+    ctxSetTopic(p, CTX_CALC, g_calc_last, now);
+  } else if (trail) {
+    ctxSetTopic(p, CTX_TRAIL, tn, now);
+    if (animal) { p->alt_kind = CTX_ANIMAL; snprintf(p->alt, sizeof(p->alt), "the %s", animal); }
+  } else if (animal) {
+    ctxSetTopic(p, CTX_ANIMAL, animal, now);
+  } else if (selfTopic(padded) != SELF_NONE) {
+    ctxSetTopic(p, CTX_SELF, "me", now);
+  }
+  if (!ctxAny(low, "what about;how about") && ctxFind(low, "why") == NULL) snprintf(p->last_q, sizeof(p->last_q), "%.*s", CTX_Q_LEN - 1, low);
+
+  // answer first, then ask: at most once a conversation, when saying hello
+  const CtxFact* f = ctxHealth(p);
+  if (f && !p->asked && n > 0 && n < BOT_Q_MAX && ctxIs(norm, "hi;hello;hey;gday;g day;morning;good morning;good afternoon;hi there")) {
+    o.n = n;
+    hbMsg(&o, "Last I heard you had %s. How's that going?", f->t);
+    n = o.n;
+    p->asked = 1;
+  }
+  return n;
 }

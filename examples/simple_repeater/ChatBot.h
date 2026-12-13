@@ -66,6 +66,9 @@ static const ChatSubst CHAT_SUBSTS[] = {
   {"mates", "friends"}, {"mate", "friend"}, {"ur", "your"}, {"u", "you"}, {"r", "are"}, {"pls", "please"},
   {"plz", "please"}, {"thx", "thanks"}, {"yeh", "yes"}, {"yea", "yes"}, {"ya", "yes"}, {"nup", "no"},
   {"gday", "hello"},
+  {"tierd", "tired"}, {"tird", "tired"}, {"exausted", "exhausted"}, {"exhuasted", "exhausted"}, {"knackerd", "knackered"},
+  {"excitd", "excited"}, {"exited", "excited"}, {"frustated", "frustrated"}, {"awsome", "awesome"}, {"recomend", "recommend"},
+  {"hikeing", "hiking"}, {"moutain", "mountain"}, {"montain", "mountain"}, {"beutiful", "beautiful"}, {"wether", "weather"},
 };
 #define CHAT_SUBST_COUNT ((int)(sizeof(CHAT_SUBSTS) / sizeof(CHAT_SUBSTS[0])))
 

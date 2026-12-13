@@ -20,14 +20,15 @@
 #include <freertos/FreeRTOS.h>
 #include <freertos/task.h>
 
-#define WIKINET_JSON_MAX   5000
+#define WIKINET_JSON_MAX   16000
 #define WIKINET_TIMEOUT_MS 6000
 #define WIKINET_RETRY_MS   20000UL
 
 namespace wikinet {
   static volatile int g_state = 0;        // 0 idle, 1 fetching, 2 done, 3 failed
   static char g_term[100];
-  static char g_json[WIKINET_JSON_MAX + 1];
+  static int g_mode = 0;                  // 0 search, 1 list of titles, 2 exact title
+  static char* g_json = NULL;           // WIKINET_JSON_MAX + 1 bytes, in PSRAM
   static char g_ssid[33];
   static char g_pass[65];
   static bool g_on = false;
@@ -55,8 +56,10 @@ namespace wikinet {
   static void task(void*) {
     char enc[320];
     urlEncode(g_term, enc, sizeof(enc));
-    String url = String("https://en.wikipedia.org/w/api.php?action=query&format=json&formatversion=2&redirects=1&generator=search&gsrsearch=") + enc +
-                 "&gsrlimit=1&prop=extracts&exintro=1&explaintext=1&exchars=900";
+    String url = String("https://en.wikipedia.org/w/api.php?action=query&format=json&formatversion=2&redirects=1");
+    if (g_mode == 1) url += String("&list=search&srlimit=7&srprop=&srsearch=") + enc;
+    else if (g_mode == 2) url += String("&prop=extracts&exintro=1&explaintext=1&titles=") + enc;
+    else url += String("&generator=search&gsrlimit=1&prop=extracts&exintro=1&explaintext=1&gsrsearch=") + enc;
     int ok = 0;
     {
       WiFiClientSecure client;
@@ -129,11 +132,14 @@ static void wikinetService(bool allowed, bool on, const char* ssid, const char* 
 }
 
 // start a lookup (false when one is running or there is no connection)
-static bool wikinetStart(const char* term) {
+static bool wikinetStart(const char* term, int mode = 0) {
   using namespace wikinet;
   if (g_state == 1 || !wikinetConnected()) return false;
   snprintf(g_term, sizeof(g_term), "%s", term);
+  if (!g_json) g_json = (char*)psBuf(WIKINET_JSON_MAX + 1);
+  if (!g_json) return false;
   g_json[0] = 0;
+  g_mode = mode;
   g_state = 1;
   if (xTaskCreate(task, "wiki", 9216, NULL, 1, NULL) != pdPASS) {
     g_state = 0;
