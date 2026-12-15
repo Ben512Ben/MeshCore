@@ -36,6 +36,7 @@
 #include <helpers/RegionMap.h>
 #include <helpers/RoutingPolicy.h>
 #include "RateLimiter.h"
+#include "SetupBot.h"   // chat style setup over the command channel
 #include "PollBot.h"      // poll bot: neighbour lists of selected repeaters, read with a guest login (pure functions and data)
 #include "RemoteCli.h"    // remote management of added (standard firmware) repeaters: command classes, paging, time words (pure functions)
 #include "ConvTypes.h"    // the conversational command bot: the request structure (the engine itself, ConvBot.h, is only in MyMesh.cpp)
@@ -127,7 +128,8 @@ struct NeighbourInfo {
 #define BOT_RELAY_WORD_MAX  15    // relay: command word length
 #define BOT_RELAY_ARG_MAX   20    // relay: longest argument and longest target name (longer requests are ignored)
 #define BOT_RELAY_CD_MAX    8     // relay: users / commands whose cooldown is tracked
-#define BOT_RELAY_USER_CD_MS (10UL * 60UL * 1000UL)   // one relay per person per 10 minutes
+#define BOT_RELAY_USER_CD_MS  (10UL * 60UL * 1000UL)  // one relay to 'all' per person per 10 minutes
+#define BOT_RELAY_NAMED_CD_MS (2UL * 60UL * 1000UL)   // one relay to a named repeater per person per 2 minutes (own timer)
 #define BOT_RELAY_CMD_CD_MS  (2UL * 60UL * 1000UL)    // one relay per command + target per 2 minutes
 #define BOT_RELAY_ALL_MS    90000UL                   // collect replies for 90 s after a command to 'all'
 #define BOT_RELAY_NAMED_MS  20000UL                   // ... or 20 s after a command to one repeater
@@ -140,7 +142,7 @@ struct NeighbourInfo {
 
 class DriftRTCClock;   // (DriftClock.h, included by main.cpp and MyMesh.cpp)
 
-class MyMesh : public mesh::Mesh, public CommonCLICallbacks {
+class MyMesh : public mesh::Mesh, public CommonCLICallbacks, public SetupHost {
   FILESYSTEM* _fs;
   uint32_t last_millis;
   uint64_t uptime_millis;
@@ -274,7 +276,8 @@ class MyMesh : public mesh::Mesh, public CommonCLICallbacks {
   };
   RelayCmd relay_cmds[BOT_RELAY_CMD_MAX];
   uint8_t relay_n;
-  RelayCd relay_user_cd[BOT_RELAY_CD_MAX];
+  RelayCd relay_user_cd[BOT_RELAY_CD_MAX];    // per person, requests to 'all'
+  RelayCd relay_named_cd[BOT_RELAY_CD_MAX];   // per person, requests to a named repeater
   RelayCd relay_cmd_cd[BOT_RELAY_CD_MAX];
   bool relay_active;
   uint8_t relay_phase;          // 0 = command waiting to be posted, 1 = collecting replies, 2 = results waiting to be queued
@@ -439,6 +442,23 @@ class MyMesh : public mesh::Mesh, public CommonCLICallbacks {
   bool sleep_target_abs;
   bool busy_armed;                 // sending seen recently ...
   unsigned long busy_until;        // ... radio stays on until a quiet period has passed
+  // chat setup ("!setup"): the dialogue, and what was running (saved on change, so "!setup last" can bring it back)
+  SetupBot setup_bot;
+  SetupState su_prev, su_now;      // as saved before this boot / scratch
+  bool su_have_prev;
+  uint32_t su_hash, su_last_ts;
+  unsigned long su_check_at;
+  void suCapture(SetupState& s);
+  void suLoadState();
+  void suSaveIfChanged();
+  void suSay(const char* msg) override;
+  void suCmd(const char* cli, char* reply) override;
+  bool suAvailable(int item) override;
+  int  suSaved(int item, int slot) override;
+  void suSetWifi(const char* name, const char* pass) override;
+  void suSwitch(int item, bool on) override;
+  void suShow() override;
+  void suRestore() override;
   bool boot_notice_pending, boot_notice_armed;   // 'Rebooted' channel message after start-up
   unsigned long boot_notice_at;
   // watchdog / radio health (item 43)

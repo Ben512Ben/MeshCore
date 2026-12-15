@@ -1000,8 +1000,8 @@ MyMesh::MyMesh(mesh::MainBoard &board, mesh::Radio &radio, mesh::MillisecondCloc
   sleep_start_at = sleep_wake_at = 0;
   sleep_duration_ms = 0;
   cycle_active = false;
-  sleep_auto_enabled = true;   // low-voltage auto-start is ON after every boot
-  blockhop_auto_enabled = true;   // item 49: automatic blockhop adding is ON after every boot
+  sleep_auto_enabled = false;  // off after every boot (!setup)
+  blockhop_auto_enabled = false;  // item 49: off after every boot (!setup)
   cycle_awake_until = 0;
   batt_check_armed = false;
   next_batt_check = 0;
@@ -1017,7 +1017,7 @@ MyMesh::MyMesh(mesh::MainBoard &board, mesh::Radio &radio, mesh::MillisecondCloc
   ron_snap_head = ron_snap_n = 0;
   list_pages_pending = 0;
   list_pages_kind = 0;
-  neighbor_alert_enabled = true;   // item 53: the new-neighbour alert is ON after every boot
+  neighbor_alert_enabled = false;  // item 53: off after every boot (!setup)
   disc_report_on = false;
   disc_heard = 0;
   disc_new = 0;
@@ -1074,6 +1074,7 @@ MyMesh::MyMesh(mesh::MainBoard &board, mesh::Radio &radio, mesh::MillisecondCloc
   relay_n = 0;   // relay: nothing on the list after every boot
   memset(relay_cmds, 0, sizeof(relay_cmds));
   memset(relay_user_cd, 0, sizeof(relay_user_cd));
+  memset(relay_named_cd, 0, sizeof(relay_named_cd));
   memset(relay_cmd_cd, 0, sizeof(relay_cmd_cd));
   relay_active = false;
   relay_phase = 0;
@@ -1087,7 +1088,10 @@ MyMesh::MyMesh(mesh::MainBoard &board, mesh::Radio &radio, mesh::MillisecondCloc
   poll_reps = NULL;   // poll bot: allocated on first use
   poll_seen = NULL;
   memset(sleepoff, 0, sizeof(sleepoff));
-  poll_auto = true;
+  poll_auto = false;   // off after every boot (!setup)
+  su_have_prev = false;
+  su_hash = su_last_ts = 0;
+  su_check_at = 0;
   poll_plan_night = 0;
   poll_sum_night = 0;
   poll_cur = -1;
@@ -1237,7 +1241,10 @@ void MyMesh::begin(FILESYSTEM *fs) {
   loadCalcKey();      // calculator channel key saved by 'calcchan set' (it stays off until 'calcchan on')
   pollLoadKeys();     // the selected poll repeaters (keys and passwords) saved by 'add' / 'remove'
   wifiSaveLoad(false);   // WiFi name, password and on / off saved by '!wifi'
+  wifi_on = false;       // ... but WiFi starts off after every boot (!setup)
   clockSaveLoad(false);  // the clock's drift correction (ppm) learned earlier
+  setup_bot.attach(this);
+  suLoadState();         // what was running before this boot ('!setup last')
 
   // establish default-scope
   {
@@ -3184,7 +3191,8 @@ bool MyMesh::relayRequest(const char* req, uint16_t who, uint8_t ch) {
   uint16_t ck = chatHash(key, kl);
   if (ck == 0) ck = 1;
   if (who == 0) who = 1;
-  if (relayCdBlocked(relay_user_cd, who) || relayCdBlocked(relay_cmd_cd, ck)) return true;
+  RelayCd* who_cd = is_all ? relay_user_cd : relay_named_cd;   // 'all' and named requests each have their own timer
+  if (relayCdBlocked(who_cd, who) || relayCdBlocked(relay_cmd_cd, ck)) return true;
 
   bool is_self = !is_all && relayNameEq(target, (int)strlen(target), _prefs.node_name);
   // a key typed as the target of 'snr' or 'neighbours' that starts a selected (polled) repeater's key: answered from the stored poll
@@ -3205,7 +3213,7 @@ bool MyMesh::relayRequest(const char* req, uint16_t who, uint8_t ch) {
     // unknown 'get' name ...) nobody would answer correctly, so nothing is sent. ('report' answers by posting, lr stays empty.)
     if (lr[0] != 0 && !relayShapeOk(word, arg, lr)) return true;
   }
-  relayCdSet(relay_user_cd, who, BOT_RELAY_USER_CD_MS);
+  relayCdSet(who_cd, who, is_all ? BOT_RELAY_USER_CD_MS : BOT_RELAY_NAMED_CD_MS);
   relayCdSet(relay_cmd_cd, ck, BOT_RELAY_CMD_CD_MS);
 
   relay_count = 0;
@@ -6126,6 +6134,18 @@ bool MyMesh::wikiMore(uint16_t who, uint8_t ch) {
 }
 
 void MyMesh::cmdbotHear(const char* text, uint32_t ts) {
+  {   // chat setup ("!setup", and the answers while it is asking): before everything else that reads "!" messages
+    const char* b = strstr(text, ": ");
+    if (b != NULL && ts > su_last_ts) {   // a replayed message is ignored
+      int nl = (int)(b - text);
+      bool own = nl == (int)strlen(_prefs.node_name) && strncmp(text, _prefs.node_name, nl) == 0;
+      if (!own && setup_bot.hear(b + 2, millis())) {
+        su_last_ts = ts;
+        suSaveIfChanged();
+        return;
+      }
+    }
+  }
   {   // "!sleep cycle off Tuna": a command for the trail bot (not a question for the ledger bot): it sends <sleep cycle off Tuna> when Tuna is awake
     const char* b = strstr(text, ": ");
     if (b != NULL) {
@@ -8059,8 +8079,14 @@ void MyMesh::loop() {
       else                        why = " (power loss)";
 #endif
       snprintf(msg, sizeof(msg), "Rebooted%s, battery %u.%02uV", why, mv / 1000, (mv % 1000) / 10);
-      chanEnqueue(msg, CHAN_GAP_MS);
+      chanEnqueue(msg, CHAN_PAIR_GAP_MS);
+      if (!setup_bot.active()) setup_bot.bootPrompt(millis());   // "Run setup?" follows the reboot notice
     }
+  }
+  setup_bot.tick(millis());
+  if (millisHasNowPassed(su_check_at)) {
+    su_check_at = futureMillis(3000);
+    suSaveIfChanged();
   }
   dailyReport();           // 24h report timer (counts while asleep too)
   blockNoticeService();    // announce newly auto-blocked repeaters
@@ -8194,4 +8220,208 @@ bool MyMesh::hasPendingWork() const {
   if (bridge.isRunning()) return true;  // bridge needs WiFi radio, can't sleep
 #endif
   return _mgr->getOutboundTotal() > 0;
+}
+
+// ---------------------- chat setup (SetupBot.h): how it reads and changes this repeater ----------------------
+#define SETUP_STATE_FILE "/setup_state"
+static_assert(SU_RELAY_MAX == BOT_RELAY_CMD_MAX && SU_FILTER_MAX == MAX_FILTER_KEYS && SU_NAME_MAX == MAX_BLOCKNAME &&
+              SU_NAME_LEN == BLOCKNAME_LEN && SU_HOP_MAX == MAX_BLOCKHOP && BOT_RELAY_WORD_MAX == 15, "SetupState sizes");
+
+static uint32_t suHashState(const SetupState& s) {
+  const uint8_t* p = (const uint8_t*)&s;
+  uint32_t h = 2166136261UL;
+  for (size_t i = 0; i < sizeof(s); i++) h = (h ^ p[i]) * 16777619UL;
+  return h;
+}
+
+void MyMesh::suCapture(SetupState& s) {
+  memset(&s, 0, sizeof(s));
+  s.magic = SU_STATE_MAGIC;
+  s.flags = (bot_on ? SUF_BOT : 0) | (test_on ? SUF_TEST : 0) | (calc_on ? SUF_CALC : 0) | (wifi_on ? SUF_WIFI : 0) |
+            (poll_auto ? SUF_POLL : 0) | (chanallow_on ? SUF_CHANALLOW : 0) | (blockhop_auto_enabled ? SUF_HOPAUTO : 0) |
+            (sleep_auto_enabled ? SUF_SLEEPAUTO : 0) | (neighbor_alert_enabled ? SUF_ALERTS : 0);
+  if (chanallow_extra_set) { s.allow_set = 1; s.allow_hash = chanallow_extra_hash; }
+  for (int i = 0; i < relay_n && i < SU_RELAY_MAX; i++) {
+    memcpy(s.relay[i].word, relay_cmds[i].word, sizeof(s.relay[i].word));
+    s.relay[i].has_arg = relay_cmds[i].has_arg;
+    s.relay[i].targets = relay_cmds[i].targets;
+  }
+  for (int i = 0; i < SU_FILTER_MAX; i++) {
+    if (!filter_keys[i].set) continue;
+    s.filter[i].len = filter_keys[i].len;
+    memcpy(s.filter[i].key, filter_keys[i].ch.secret, filter_keys[i].len);
+  }
+  for (int i = 0; i < SU_NAME_MAX; i++) memcpy(s.name[i], blockname[i].name, SU_NAME_LEN);
+  for (int i = 0; i < SU_HOP_MAX; i++) {
+    if (blockhop[i].len == 0 || blockhop[i].is_auto) continue;
+    s.hop[i].len = blockhop[i].len;
+    memcpy(s.hop[i].key, blockhop[i].key, 3);
+  }
+}
+
+void MyMesh::suLoadState() {
+  su_have_prev = false;
+  if (_fs != NULL && _fs->exists(SETUP_STATE_FILE)) {
+#if defined(RP2040_PLATFORM)
+    File f = _fs->open(SETUP_STATE_FILE, "r");
+#else
+    File f = _fs->open(SETUP_STATE_FILE);
+#endif
+    if (f) {
+      int n = f.read((uint8_t*)&su_prev, sizeof(su_prev));
+      f.close();
+      su_have_prev = n == (int)sizeof(su_prev) && su_prev.magic == SU_STATE_MAGIC;
+    }
+  }
+  suCapture(su_now);            // the all-off state of this boot is not written: the saved one stays until something changes
+  su_hash = suHashState(su_now);
+}
+
+void MyMesh::suSaveIfChanged() {
+  if (_fs == NULL) return;
+  suCapture(su_now);
+  uint32_t h = suHashState(su_now);
+  if (h == su_hash) return;
+#if defined(NRF52_PLATFORM) || defined(STM32_PLATFORM)
+  _fs->remove(SETUP_STATE_FILE);
+  File f = _fs->open(SETUP_STATE_FILE, FILE_O_WRITE);
+#elif defined(RP2040_PLATFORM)
+  File f = _fs->open(SETUP_STATE_FILE, "w");
+#else
+  File f = _fs->open(SETUP_STATE_FILE, "w", true);
+#endif
+  if (!f) return;   // tried again at the next check
+  bool ok = f.write((const uint8_t*)&su_now, sizeof(su_now)) == sizeof(su_now);
+  f.close();
+  if (ok) su_hash = h;
+}
+
+void MyMesh::suSay(const char* msg) { chanEnqueueSoon(msg); }
+
+void MyMesh::suCmd(const char* cli, char* reply) {
+  char buf[200];
+  snprintf(buf, sizeof(buf), "%s", cli);
+  bool was = from_channel;
+  from_channel = true;   // same limits as a command that came over the channel (keys are never echoed)
+  cmd_to_all = false;
+  cmd_hops = -1;
+  handleCommand(0, buf, reply);
+  from_channel = was;
+}
+
+bool MyMesh::suAvailable(int item) {
+#if defined(ESP32) && defined(WIKI_ENABLED)
+  (void)item;
+  return true;
+#else
+  return item != SUI_WIFI;
+#endif
+}
+
+int MyMesh::suSaved(int item, int slot) {
+  int n = 0;
+  switch (item) {
+    case SUI_BOT: return bot_key_set;
+    case SUI_TEST: return slot >= 1 && slot <= TEST_CH_MAX && test_slot_set[slot - 1];
+    case SUI_CALC: return calc_key_set;
+    case SUI_WIFI: return wifi_ssid[0] != 0;
+    case SUI_BEACON: return slot == 1 ? beacon_msg[0] != 0 : beacon_chan_set;
+    case SUI_RELAY: return relay_n;
+    case SUI_CHANALLOW: return chanallow_extra_set;
+    case SUI_FILTER: for (int i = 0; i < MAX_FILTER_KEYS; i++) n += filter_keys[i].set; return n;
+    case SUI_NAME: for (int i = 0; i < MAX_BLOCKNAME; i++) n += blockname[i].name[0] != 0; return n;
+    case SUI_HOP: for (int i = 0; i < MAX_BLOCKHOP; i++) n += blockhop[i].len != 0; return n;
+  }
+  return 0;
+}
+
+void MyMesh::suSetWifi(const char* name, const char* pass) {
+  snprintf(wifi_ssid, sizeof(wifi_ssid), "%s", name);
+  snprintf(wifi_pass, sizeof(wifi_pass), "%s", pass);
+  wifiSaveLoad(true);
+}
+
+void MyMesh::suSwitch(int item, bool on) {
+  if (item == SUI_WIFI) {
+    wifi_on = on && wifi_ssid[0] != 0;
+    wifiSaveLoad(true);
+  } else if (item == SUI_POLL) {
+    poll_auto = on;
+    if (on && !pollEnabled()) chanEnqueueSoon("Note: polling also needs the HikeBot key");
+  }
+}
+
+void MyMesh::suShow() {
+  const struct { const char* n; bool on; } t[] = {
+    {"HikeBot", bot_on}, {"test", test_on}, {"calc", calc_on}, {"WiFi", wifi_on}, {"poll", poll_auto}, {"beacon", beacon_on},
+    {"allow", chanallow_on}, {"hop-auto", blockhop_auto_enabled}, {"sleep", sleep_auto_enabled}, {"alerts", neighbor_alert_enabled} };
+  char on[SU_MSG_MAX + 1] = "On:", off[SU_MSG_MAX + 1] = "Off:";
+  for (size_t i = 0; i < sizeof(t) / sizeof(t[0]); i++) {
+    char* d = t[i].on ? on : off;
+    size_t l = strlen(d);
+    snprintf(d + l, SU_MSG_MAX + 1 - l, " %s", t[i].n);
+  }
+  if (on[3] == 0) strcpy(on, "On: nothing");
+  chanEnqueueSoon(on);
+  if (off[4] != 0) chanEnqueueSoon(off);
+  char lists[SU_MSG_MAX + 1];
+  snprintf(lists, sizeof(lists), "Lists: relay %d, filters %d, names %d, hops %d",
+           suSaved(SUI_RELAY, 0), suSaved(SUI_FILTER, 0), suSaved(SUI_NAME, 0), suSaved(SUI_HOP, 0));
+  chanEnqueueSoon(lists);
+}
+
+// only ever switches on / adds what is missing now. The beacon and a manual sleep cycle are never restored.
+void MyMesh::suRestore() {
+  if (!su_have_prev) {
+    chanEnqueueSoon("Nothing saved from before the reboot");
+    return;
+  }
+  const SetupState& s = su_prev;
+  if ((s.flags & SUF_BOT) && bot_key_set) bot_on = true;
+  if ((s.flags & SUF_TEST) && testCount() > 0) test_on = true;
+  if ((s.flags & SUF_CALC) && calc_key_set) calc_on = true;
+  if ((s.flags & SUF_WIFI) && wifi_ssid[0]) { wifi_on = true; wifiSaveLoad(true); }
+  if (s.flags & SUF_POLL) poll_auto = true;
+  if (s.flags & SUF_HOPAUTO) blockhop_auto_enabled = true;
+  if (s.flags & SUF_SLEEPAUTO) sleep_auto_enabled = true;
+  if (s.flags & SUF_ALERTS) neighbor_alert_enabled = true;
+  if (s.allow_set && !chanallow_extra_set) { chanallow_extra_set = true; chanallow_extra_hash = s.allow_hash; }
+  if (s.flags & SUF_CHANALLOW) chanallow_on = true;
+  for (int i = 0; i < SU_RELAY_MAX; i++) {
+    if (s.relay[i].word[0] == 0 || relayFind(s.relay[i].word) >= 0 || relay_n >= BOT_RELAY_CMD_MAX) continue;
+    memset(&relay_cmds[relay_n], 0, sizeof(relay_cmds[relay_n]));
+    memcpy(relay_cmds[relay_n].word, s.relay[i].word, sizeof(s.relay[i].word));
+    relay_cmds[relay_n].has_arg = s.relay[i].has_arg;
+    relay_cmds[relay_n].targets = s.relay[i].targets;
+    relay_n++;
+  }
+  for (int i = 0; i < SU_FILTER_MAX; i++) {
+    int len = s.filter[i].len;
+    if (len != 16 && len != 32) continue;
+    int free_idx = -1;
+    bool have = false;
+    for (int k = 0; k < MAX_FILTER_KEYS; k++) {
+      if (!filter_keys[k].set) { if (free_idx < 0) free_idx = k; }
+      else if (filter_keys[k].len == len && memcmp(filter_keys[k].ch.secret, s.filter[i].key, len) == 0) have = true;
+    }
+    if (have || free_idx < 0) continue;
+    FilterKey& f = filter_keys[free_idx];
+    memset(&f, 0, sizeof(f));
+    memcpy(f.ch.secret, s.filter[i].key, len);
+    mesh::Utils::sha256(f.ch.hash, sizeof(f.ch.hash), f.ch.secret, len);
+    f.len = (uint8_t)len;
+    f.set = true;
+  }
+  for (int i = 0; i < SU_NAME_MAX; i++) {
+    if (s.name[i][0] == 0) continue;
+    char reply[SU_REPLY_MAX], cli[48];
+    snprintf(cli, sizeof(cli), "blockname add %.31s", s.name[i]);
+    reply[0] = 0;
+    suCmd(cli, reply);
+  }
+  for (int i = 0; i < SU_HOP_MAX; i++) {
+    if (s.hop[i].len >= 1 && s.hop[i].len <= 3) blockHopAdd(s.hop[i].key, s.hop[i].len, false);
+  }
+  chanEnqueueSoon("Restored what was on before the reboot (not the beacon)");
+  suShow();
 }
