@@ -199,11 +199,9 @@ build_all_firmwares_by_suffix() {
   done
 }
 
-# only these repeater firmwares are built (Heltec T096, Heltec V4, Heltec T114 without display)
+# only this repeater firmware is built: the Heltec V4 (the trailbot firmware outgrew the T096 and T114)
 REPEATER_TARGETS=(
-  "Heltec_t096_repeater"
   "heltec_v4_repeater"
-  "Heltec_t114_without_display_repeater"
 )
 
 build_repeater_firmwares() {
