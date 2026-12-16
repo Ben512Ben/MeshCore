@@ -970,8 +970,9 @@ MyMesh::MyMesh(mesh::MainBoard &board, mesh::Radio &radio, mesh::MillisecondCloc
   memset(blockname, 0, sizeof(blockname));
   block_name_hit = false;
   memset(filter_keys, 0, sizeof(filter_keys));
-  chanallow_on = chanallow_extra_set = false;
-  chanallow_extra_hash = 0;
+  chanallow_on = false;
+  chanallow_extra_n = 0;
+  memset(chanallow_extra_hash, 0, sizeof(chanallow_extra_hash));
   chanallow_dropped = 0;
   chanallow_adv_dropped = 0;
   cmd_hops = -1;
@@ -2041,6 +2042,36 @@ int MyMesh::formatNeighborList(char* reply, int page) {
 #endif
 }
 
+// 'chanallow set': adds one extra allowed channel hash and writes the reply. Up to CHANALLOW_SLOTS are kept; when all are in use
+// the oldest one is overwritten. A hash that is already in the list, or already always allowed, uses no slot.
+void MyMesh::chanAllowAdd(uint8_t h, char* reply) {
+  if (chan_key_set && h == chan.hash[0]) {
+    snprintf(reply, 80, "%02X already allowed (command channel)", h);
+    return;
+  }
+  if (h == public_chan.hash[0]) {
+    snprintf(reply, 80, "%02X already allowed (Public)", h);
+    return;
+  }
+  for (uint8_t i = 0; i < chanallow_extra_n; i++) {
+    if (chanallow_extra_hash[i] == h) {   // already there: it keeps its place in the overwrite order
+      int left = CHANALLOW_SLOTS - chanallow_extra_n;
+      snprintf(reply, 80, "%02X already in list, %d slot%s remaining", h, left, left == 1 ? "" : "s");
+      return;
+    }
+  }
+  if (chanallow_extra_n < CHANALLOW_SLOTS) {
+    chanallow_extra_hash[chanallow_extra_n++] = h;
+    int left = CHANALLOW_SLOTS - chanallow_extra_n;
+    snprintf(reply, 80, "OK - extra channel hash %02X, %d slot%s remaining", h, left, left == 1 ? "" : "s");
+  } else {   // full: drop the oldest (the first), shift the rest down, the new one goes last
+    uint8_t old = chanallow_extra_hash[0];
+    memmove(&chanallow_extra_hash[0], &chanallow_extra_hash[1], CHANALLOW_SLOTS - 1);
+    chanallow_extra_hash[CHANALLOW_SLOTS - 1] = h;
+    snprintf(reply, 80, "OK - extra channel hash %02X, %02X overwritten, 0 slots remaining", h, old);
+  }
+}
+
 // true if the relay whitelist is on and this is a flood advert, or a channel message from a channel that is not allowed
 bool MyMesh::chanAllowBlocks(const mesh::Packet* packet) {
   if (!chanallow_on || !packet->isRouteFlood()) return false;
@@ -2054,7 +2085,9 @@ bool MyMesh::chanAllowBlocks(const mesh::Packet* packet) {
   uint8_t h = packet->payload[0];   // channel hash, sent in the clear
   if (chan_key_set && h == chan.hash[0]) return false;   // the command channel is always allowed
   if (h == public_chan.hash[0]) return false;            // so is Public
-  if (chanallow_extra_set && h == chanallow_extra_hash) return false;
+  for (uint8_t i = 0; i < chanallow_extra_n; i++) {
+    if (h == chanallow_extra_hash[i]) return false;      // one of the extra allowed channels
+  }
   chanallow_dropped++;
   return true;
 }
@@ -2194,12 +2227,15 @@ void MyMesh::dailyReport() {   // every 24h from boot: one short summary message
 
 // Item 45: the daily report is one short message: battery now (and the 24 h change once 24 h of readings exist),
 // chip temperature high and low from the hourly log, radio-on share. Skipped without a key or without logged data.
-// Example: "Battery 80%, down 2% over 24h. Chip temp hi 47C lo 15C. Radio on 100%."
+// Example: "Battery 3.92V 80%, down 2% over 24h. Chip temp hi 47C lo 15C. Radio on 100%. Tx 14dBm, LNA on."
+// Tx power is the configured one; the LNA state is only given on boards that can control it. The channel message is cut at
+// CHAN_MSG_MAX including the repeater's name in front, so when a long name leaves no room the last fields are left out, in the
+// order LNA, Tx, radio on. Battery and chip temperature always stay.
 void MyMesh::queueReport() {
   if (!chan_key_set || batt_log_count == 0) return;
   char buf[CHAN_MSG_MAX + 1];
   unsigned mv_new = batt_log[(batt_log_head + 23) % 24];   // newest hourly reading (the one the trend uses)
-  int pos = snprintf(buf, 24, "Battery %d%%", battPercent(mv_new));
+  int pos = snprintf(buf, 32, "Battery %u.%02uV %d%%", mv_new / 1000, (mv_new % 1000) / 10, battPercent(mv_new));
   if (batt_trend_valid) {
     int d = (int)(mv_new / 10) - (int)(batt_prev24 / 10);   // centivolts, as in batttrend (item 33)
     int a = d < 0 ? -d : d;
@@ -2227,9 +2263,32 @@ void MyMesh::queueReport() {
     int lo = tmin >= 0 ? (tmin + 5) / 10 : -((-tmin + 5) / 10);
     pos += snprintf(&buf[pos], 40, " Chip temp hi %dC lo %dC.", hi, lo);
   }
+  int name_len = (int)strlen(_prefs.node_name) + 2;   // what postChannel() puts in front: "<name>: "
+  if (name_len > 39) name_len = 39;
+  int limit = CHAN_MSG_MAX - name_len;                // room left for the report text
+  bool room = true;                                   // once a field does not fit, the later ones are left out too
   int on = batt_trend_valid ? radioOnPercentTrend() : -1;   // the same 24 h as the trend, else since boot
   if (on < 0) on = radioOnPercentSinceOldest();
-  if (on >= 0) pos += snprintf(&buf[pos], 24, " Radio on %d%%.", on);
+  if (on >= 0) {
+    char f[24];
+    int n = snprintf(f, sizeof(f), " Radio on %d%%.", on);
+    if (pos + n <= limit) pos += snprintf(&buf[pos], 24, "%s", f);
+    else room = false;
+  }
+  if (room) {
+    char f[16];
+    int n = snprintf(f, sizeof(f), " Tx %ddBm", (int)_prefs.tx_power_dbm);
+    if (pos + n + 1 <= limit) {   // +1 for the closing '.'
+      pos += snprintf(&buf[pos], 16, "%s", f);
+      if (board.canControlLoRaFemLna()) {   // only boards with a controllable LNA
+        const char* l = board.isLoRaFemLnaEnabled() ? ", LNA on" : ", LNA off";
+        int ln = (int)strlen(l);
+        if (pos + ln + 1 <= limit) pos += snprintf(&buf[pos], 12, "%s", l);
+      }
+      buf[pos++] = '.';
+      buf[pos] = 0;
+    }
+  }
   chanEnqueue(buf, CHAN_GAP_MS, true);
 }
 
@@ -2401,23 +2460,23 @@ void MyMesh::handleChannelCommand(const char* text, uint32_t ts, int hops) {
   buf[cmd_len] = 0;
 
   bool timed_sleep = (strncmp(buf, "sleep until ", 12) == 0) || (strncmp(buf, "sleep ", 6) == 0 && buf[6] >= '0' && buf[6] <= '9');
-  bool secret_get = false;   // never hand out the private key or passwords over the channel
-  if (strncmp(buf, "get ", 4) == 0) {
-    for (const char* p = buf + 4; *p; p++) {
-      if (strncmp(p, "prv", 3) == 0 || strncmp(p, "password", 8) == 0 || strncmp(p, "secret", 6) == 0) secret_get = true;
+  // The whole CLI works on the command channel. A command given to 'all' has to be safe to run on every repeater at once, so only
+  // read-only commands, 'get', and the commands that are meant for 'all' (the list below) are accepted that way. Everything else,
+  // and anything that touches a key or password, is accepted only when addressed to this repeater by name.
+  bool secret = false;
+  if (strncmp(buf, "get ", 4) == 0 || strncmp(buf, "set ", 4) == 0 || strncmp(buf, "password ", 9) == 0) {
+    for (const char* p = buf; *p; p++) {
+      if (strncmp(p, "prv", 3) == 0 || strncmp(p, "password", 8) == 0 || strncmp(p, "secret", 6) == 0) secret = true;
     }
   }
-  // item 46: 'reboot' and 'set tx <n>' are accepted only when addressed to this repeater by name (never to 'all')
-  // item 51: the full 'neighbors list' is named-only too (every repeater sending several pages would cost too much airtime)
-  bool named_only = strcmp(buf, "reboot") == 0 || strncmp(buf, "set tx ", 7) == 0
-                    || strncmp(buf, "neighbors list", 14) == 0 || strncmp(buf, "neighbours list", 15) == 0
-                    || strcmp(buf, "discover neighbors") == 0 || strcmp(buf, "discover neighbours") == 0   // item 52 (named only: every
-                    || strcmp(buf, "discover.neighbors") == 0;                                           // repeater transmitting at once would collide)
-  bool allowed = timed_sleep || strcmp(buf, "battlog") == 0 || strcmp(buf, "battpct") == 0 || strcmp(buf, "batttrend") == 0 || strcmp(buf, "templog") == 0
+  bool all_ok = timed_sleep || strcmp(buf, "battlog") == 0 || strcmp(buf, "battpct") == 0 || strcmp(buf, "batttrend") == 0 || strcmp(buf, "templog") == 0
                  || strcmp(buf, "status") == 0 || strcmp(buf, "report") == 0 || strcmp(buf, "advert") == 0
                  || strcmp(buf, "ver") == 0 || strcmp(buf, "clock") == 0   // read-only commands
+                 || strcmp(buf, "board") == 0 || strcmp(buf, "gps") == 0 || strcmp(buf, "powersaving") == 0
+                 || strncmp(buf, "sensor get ", 11) == 0 || strncmp(buf, "sensor list", 11) == 0
+                 || strncmp(buf, "region list ", 12) == 0 || strncmp(buf, "region get ", 11) == 0 || strcmp(buf, "region home") == 0
                  || strcmp(buf, "stats-core") == 0 || strcmp(buf, "stats-radio") == 0 || strcmp(buf, "stats-packets") == 0
-                 || (strncmp(buf, "get ", 4) == 0 && !secret_get)   // every 'get' command except the secrets
+                 || strncmp(buf, "get ", 4) == 0   // every 'get' command (the ones for a key or password are named-only, see 'secret')
                  || strncmp(buf, "blockhop ", 9) == 0   // blockhop add / remove / list / clear
                  || strncmp(buf, "snr ", 4) == 0   // item 50: snr <id>
                  || strcmp(buf, "neighbors") == 0 || strcmp(buf, "neighbors summary") == 0   // item 51 (bare = summary over the channel)
@@ -2425,12 +2484,14 @@ void MyMesh::handleChannelCommand(const char* text, uint32_t ts, int hops) {
                  || strncmp(buf, "neighbors alert", 15) == 0 || strncmp(buf, "neighbours alert", 16) == 0   // item 53
                  || strncmp(buf, "blockname ", 10) == 0   // blockname add / remove / list / clear
                  || strcmp(buf, "chanallow") == 0 || strncmp(buf, "chanallow ", 10) == 0   // chanallow on / off / set / clear
-                 || strcmp(buf, "filterchan get") == 0 || strncmp(buf, "filterchan set ", 15) == 0   // (never 'filterchan get <slot>': it shows a key)
+                 || strcmp(buf, "filterchan get") == 0 || strncmp(buf, "filterchan set ", 15) == 0   // ('filterchan get <slot>' shows a key: named-only)
                  || strncmp(buf, "filterchan clear", 16) == 0
                  || strcmp(buf, "sleep cycle on") == 0 || strcmp(buf, "sleep cycle off") == 0
-                 || strcmp(buf, "sleep auto on") == 0 || strcmp(buf, "sleep auto off") == 0
-                 || (named_only && !to_all);   // item 46
-  if (!allowed) return;   // only these commands can be given over the channel
+                 || strcmp(buf, "sleep auto on") == 0 || strcmp(buf, "sleep auto off") == 0;
+  if (secret) all_ok = false;
+  // (item 46: 'reboot' and 'set tx <n>', item 51: 'neighbors list', item 52: 'discover neighbors' were already named-only; they are
+  // not in the list above, so they still are. A command that is neither in the list nor addressed by name is ignored.)
+  if (to_all && !all_ok) return;
 
   if (ts <= last_cmd_ts) return;   // replayed or duplicate command
   last_cmd_ts = ts;
@@ -2470,6 +2531,8 @@ void MyMesh::handleChannelCommand(const char* text, uint32_t ts, int hops) {
       handleCommand(0, cmd, reply);   // the normal CLI path: stores it, saves it and applies it
       snprintf(reply, 32, "OK - tx %d", val);
     }
+  } else if (strncmp(buf, "region load", 11) == 0) {   // 'region load' takes the next lines as region entries until a blank line, which the channel can't send
+    strcpy(reply, "Err - region load is serial only");
   } else {
     handleCommand(0, buf, reply);   // (0 = no clock sync from channel messages)
   }
@@ -2965,29 +3028,35 @@ bool MyMesh::handleSleepCommandsInner(uint32_t sender_timestamp, char* command, 
     const char* sub = command + 9;
     while (*sub == ' ') sub++;
     if (*sub == 0) {
-      char cmdh[8], extra[8];
+      char cmdh[8], extra[CHANALLOW_SLOTS * 3 + 1];
       if (chan_key_set) snprintf(cmdh, sizeof(cmdh), "%02X", chan.hash[0]);
       else strcpy(cmdh, "-");
-      if (chanallow_extra_set) snprintf(extra, sizeof(extra), "%02X", chanallow_extra_hash);
-      else strcpy(extra, "-");
+      if (chanallow_extra_n == 0) {
+        strcpy(extra, "-");
+      } else {   // "A1,3F,7C", in the order added
+        extra[0] = 0;
+        for (uint8_t i = 0; i < chanallow_extra_n; i++) {
+          char one[4];
+          snprintf(one, sizeof(one), i ? ",%02X" : "%02X", chanallow_extra_hash[i]);
+          strcat(extra, one);
+        }
+      }
       char upstr[24];   // uptime covers the same period as the counters (both reset at reboot), so counters / uptime estimate the power saving, item 48
       fmtUptime(upstr, sizeof(upstr), (unsigned long)(uptime_millis / 1000ULL));
-      snprintf(reply, 120, "chanallow %s, cmd %s, Public %02X, extra %s, dropped msgs %lu, adverts %lu, up %s", chanallow_on ? "on" : "off",
+      snprintf(reply, 130, "chanallow %s, cmd %s, Public %02X, extra %s, dropped msgs %lu, adverts %lu, up %s", chanallow_on ? "on" : "off",
                cmdh, public_chan.hash[0], extra, (unsigned long)chanallow_dropped, (unsigned long)chanallow_adv_dropped, upstr);
     } else if (strcmp(sub, "on") == 0 || strcmp(sub, "off") == 0) {
       chanallow_on = (sub[1] == 'n');
       strcpy(reply, chanallow_on ? "OK - chanallow on" : "OK - chanallow off");
     } else if (strcmp(sub, "clear") == 0) {
-      chanallow_extra_set = false;
-      chanallow_extra_hash = 0;
+      chanallow_extra_n = 0;
+      memset(chanallow_extra_hash, 0, sizeof(chanallow_extra_hash));
       strcpy(reply, "OK - extra channel cleared");
     } else if (memcmp(sub, "set ", 4) == 0) {
       const char* a = sub + 4;
       while (*a == ' ') a++;
       if (strlen(a) == 2 && hexNibble(a[0]) >= 0 && hexNibble(a[1]) >= 0) {   // a 2 character hash
-        chanallow_extra_hash = (uint8_t)((hexNibble(a[0]) << 4) | hexNibble(a[1]));
-        chanallow_extra_set = true;
-        snprintf(reply, 60, "OK - extra channel hash %02X", chanallow_extra_hash);
+        chanAllowAdd((uint8_t)((hexNibble(a[0]) << 4) | hexNibble(a[1])), reply);
       } else if (from_channel && a[0] != '#') {   // a key never goes over the channel (a #name is public, so it may)
         strcpy(reply, "Err - over the channel give a 2 character hash or a #name");
       } else {
@@ -3001,9 +3070,7 @@ bool MyMesh::handleSleepCommandsInner(uint32_t sender_timestamp, char* command, 
           memset(&tmpc, 0, sizeof(tmpc));
           memcpy(tmpc.secret, tmp, len);
           mesh::Utils::sha256(tmpc.hash, sizeof(tmpc.hash), tmpc.secret, len);
-          chanallow_extra_hash = tmpc.hash[0];
-          chanallow_extra_set = true;
-          snprintf(reply, 60, "OK - extra channel hash %02X", chanallow_extra_hash);
+          chanAllowAdd(tmpc.hash[0], reply);
         }
       }
     } else {

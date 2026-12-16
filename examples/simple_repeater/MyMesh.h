@@ -71,11 +71,11 @@ struct NeighbourInfo {
 };
 
 #ifndef FIRMWARE_BUILD_DATE
-  #define FIRMWARE_BUILD_DATE   "14 Aug 2026"
+  #define FIRMWARE_BUILD_DATE   "03 Dec 2026"
 #endif
 
 #ifndef FIRMWARE_VERSION
-  #define FIRMWARE_VERSION   "v1.17.1"
+  #define FIRMWARE_VERSION   "v1.19"
 #endif
 
 #define FIRMWARE_ROLE "repeater"
@@ -84,6 +84,7 @@ struct NeighbourInfo {
 #define BLOCKHOP_PER_PAGE 5   // entries shown by one 'blockhop list'
 #define CHAN_KEY_FILE "/chan_key"
 #define CHAN_Q_MAX   6    // channel messages waiting to be posted
+#define CHANALLOW_SLOTS 5   // extra channels 'chanallow set' can hold (besides the command channel and Public)
 #define CHAN_MSG_MAX 150  // max bytes of a channel message ("name: text")
 #define MAX_BLOCKNAME 20        // names in the 'blockname' list
 #define BLOCKNAME_LEN 32        // 31 characters + terminator
@@ -172,8 +173,9 @@ class MyMesh : public mesh::Mesh, public CommonCLICallbacks {
   FilterKey filter_keys[MAX_FILTER_KEYS];   // extra read-only channel keys (RAM only)
 
   // 'chanallow' relay whitelist (RAM only, off after every boot)
-  bool chanallow_on, chanallow_extra_set;
-  uint8_t chanallow_extra_hash;
+  bool chanallow_on;
+  uint8_t chanallow_extra_hash[CHANALLOW_SLOTS];   // extra allowed channel hashes, in the order added (oldest first)
+  uint8_t chanallow_extra_n;                       // how many of the slots are in use
   uint32_t chanallow_dropped;       // channel messages not relayed
   uint32_t chanallow_adv_dropped;   // flood adverts not relayed (item 36)
 
@@ -275,6 +277,7 @@ class MyMesh : public mesh::Mesh, public CommonCLICallbacks {
   void formatNeighborSummary(char* reply);            // item 51: 'neighbors summary'
   int formatNeighborList(char* reply, int page);      // item 51: 'neighbors list [page]', returns the number of pages
   bool chanAllowBlocks(const mesh::Packet* packet);
+  void chanAllowAdd(uint8_t h, char* reply);
   bool setChannelKey(const char* key);
   void saveChannelKey();
   void loadChannelKey();
