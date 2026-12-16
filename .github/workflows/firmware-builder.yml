@@ -54,7 +54,7 @@ jobs:
 
       - name: Build Firmware
         env:
-          FIRMWARE_VERSION: v1.19
+          FIRMWARE_VERSION: v1.19.0
         run: /usr/bin/env bash build.sh build-firmware ${{ matrix.target }}
 
       - name: Upload Workflow Artifacts
