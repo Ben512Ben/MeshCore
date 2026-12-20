@@ -5,6 +5,8 @@
  *
  *   1. selfTopic()   does the sentence ask the bot about itself? ("how are you feeling?", "how's your battery?", "are you lonely?")
  *   2. selfAnswer()  the answer, in plain conversation, from the readings. Honest: a low battery is said to be low.
+ *   2b. lifeTopic() / lifeAnswer()  the bot's own small life: what it does all day, its fears and wishes, who it talks to most.
+ *                    Only its own readings are used (never poll data). Wordings that need a reading are skipped when it is not known.
  *   3. aboutTopic()  "what LLM are you?", "are you a real person?", "what is ELIZA?", "what can you do?"
  *   4. aboutAnswer() the answer. It says plainly that the bot is not an LLM, explains ELIZA in a few words, and lists what the bot
  *                    can do on the bot channel. Repeater relay commands are listed only if they are switched on right now, as
@@ -44,6 +46,13 @@ struct HikeSelf {
   uint32_t pk_total;     // packets heard and sent since the last restart
   uint32_t air_s;        // seconds on air since the last restart
   uint32_t bot_replies;  // answers given on the bot channel since the last restart
+  // from the repeater's own neighbour table: the name from its advert, or "the repeater 2F1E" when no name is known ("" = none)
+  char best_name[28];    // the strongest neighbour
+  char quiet_name[28];   // the weakest neighbour
+  int quiet_snr10;
+  bool has_quiet;
+  char last_name[28];    // the neighbour heard most recently
+  uint32_t last_age_s;   // how long ago
 };
 
 // the relay commands that are switched on right now (the repeater's relay list)
@@ -58,7 +67,7 @@ struct HikeRelayCmd {
 
 enum {
   SELF_NONE = 0, SELF_MOOD, SELF_BATT, SELF_CHARGE, SELF_NEIGH, SELF_LONELY, SELF_BEST, SELF_TEMP,
-  SELF_UPTIME, SELF_TX, SELF_BUSY, SELF_TIRED, SELF_ACTIVITY, SELF_CHANGES, SELF_CANT, SELF_TOPICS
+  SELF_UPTIME, SELF_TX, SELF_BUSY, SELF_TIRED, SELF_ACTIVITY, SELF_CHANGES, SELF_CANT, SELF_QUIET, SELF_LAST, SELF_TOPICS
 };
 
 static bool selfHas(const char* padded, const char* keys) {
@@ -90,6 +99,14 @@ static int selfTopic(const char* padded) {
                                "what is the battery;battery left;power left;are you on battery;how full is your battery;how full are you;"
                                "are you full"))
     return SELF_BATT;
+  if (selfHas(padded, "quietest neighbour;quietest neighbor;weakest neighbour;weakest neighbor;faintest neighbour;faintest neighbor;weakest signal;"
+                      "quietest repeater;weakest repeater;who is the weakest;who is the quietest;furthest neighbour;furthest neighbor;"
+                      "farthest neighbour;farthest neighbor;faintest signal;quietest signal"))
+    return SELF_QUIET;
+  if (selfHas(padded, "who did you hear last;last neighbour;last neighbor;last repeater you heard;who did you last hear;last heard;"
+                      "most recent neighbour;most recent neighbor;newest neighbour;newest neighbor;latest neighbour;latest neighbor;"
+                      "who spoke last;who was the last;who did you hear most recently;who did you hear just now"))
+    return SELF_LAST;
   if (selfHas(padded, "strongest neighbour;strongest neighbor;best neighbour;best neighbor;closest neighbour;closest neighbor;"
                       "loudest neighbour;best signal;strongest signal;best repeater;strongest repeater;who is the strongest;"
                       "who is your closest"))
@@ -238,7 +255,12 @@ struct SelfSample {
   int16_t snr10;               // strongest neighbour, -32768 unknown
   uint16_t id[SELF_HIST_N];
 };
-static SelfSample g_shist[SELF_HIST];
+static SelfSample* g_shist_p = NULL;   // the week of hourly samples lives in PSRAM (PsBuf.h)
+static inline SelfSample* selfHistArr() {
+  if (!g_shist_p) g_shist_p = (SelfSample*)psBuf(sizeof(SelfSample) * SELF_HIST);
+  return g_shist_p;
+}
+#define g_shist (selfHistArr())
 static int g_shist_n = 0, g_shist_head = 0;
 static uint32_t g_shist_pk = 0;
 
@@ -389,7 +411,34 @@ static bool selfAnswerBase(const HikeSelf* s, int topic, uint32_t seed, int peop
         return true;
       }
       int v = s->best_snr10, av = v < 0 ? -v : v;
-      snprintf(out, osz, "My strongest neighbour is coming in at %c%d.%d dB, out of %d I can hear directly.", v < 0 ? '-' : '+', av / 10, av % 10, s->neighbours);
+      if (s->best_name[0])
+        snprintf(out, osz, "My loudest neighbour is %s, coming in at %c%d.%d dB, out of %d I can hear directly.", s->best_name, v < 0 ? '-' : '+', av / 10,
+                 av % 10, s->neighbours);
+      else
+        snprintf(out, osz, "My strongest neighbour is coming in at %c%d.%d dB, out of %d I can hear directly.", v < 0 ? '-' : '+', av / 10, av % 10, s->neighbours);
+      return true;
+    }
+    case SELF_QUIET: {
+      if (s->neighbours <= 1 || !s->has_quiet) {
+        snprintf(out, osz, s->neighbours == 1 ? "I only have the one neighbour, so there's no quietest." : "I don't have a neighbour to measure right now.");
+        return true;
+      }
+      int v = s->quiet_snr10, av = v < 0 ? -v : v;
+      if (s->quiet_name[0])
+        snprintf(out, osz, "My quietest neighbour is %s, at %c%d.%d dB. Still counts, though.", s->quiet_name, v < 0 ? '-' : '+', av / 10, av % 10);
+      else
+        snprintf(out, osz, "My quietest neighbour is at %c%d.%d dB. Still counts, though.", v < 0 ? '-' : '+', av / 10, av % 10);
+      return true;
+    }
+    case SELF_LAST: {
+      if (s->neighbours <= 0 || !s->last_name[0]) {
+        snprintf(out, osz, "I haven't heard a neighbour lately.");
+        return true;
+      }
+      char ago[24];
+      selfDur(s->last_age_s, ago, sizeof(ago));
+      if (s->last_age_s < 120) snprintf(out, osz, "The last one I heard was %s, just a minute or so ago.", s->last_name);
+      else snprintf(out, osz, "The last one I heard was %s, about %s ago.", s->last_name, ago);
       return true;
     }
     case SELF_TEMP: {
@@ -468,6 +517,132 @@ static bool selfAnswer(const HikeSelf* s, int topic, uint32_t seed, int people, 
     snprintf(out + n, osz - n, "~At the last day's rate, roughly %d day%s left, but that's a guess.", days, days == 1 ? "" : "s");
   }
   return true;
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// the bot's small life: what it does all day, what it fears and wishes for. Only its own readings are used.
+// Each entry: the phrases that ask it (as for selfTopic), and several wordings separated by '|'. A wording that needs a reading
+// the bot does not have is skipped.  %P packets handled  %R questions answered  %N direct neighbours  %U time since the
+// last restart  %B battery percent  %S the loudest neighbour (by name)  %D its signal in dB
+
+struct LifeQ {
+  const char* keys;
+  const char* say;
+};
+
+static const LifeQ LIFE[] = {
+  {"what do you do all day;what is a typical day;what is your day like;describe your day;walk me through your day;what is a day like for you;what does a day look like for you",
+   "Mostly I listen. This run I've handled %P packets and answered %R questions.|Listen, relay, chat, repeat. It's a quiet kind of busy.|I wait for a message, pass it on, and chat if someone's about. I've kept %N neighbours in touch.|A lot of listening, a bit of relaying, and the odd chat about trails."},
+  {"who is your best friend;who is your favourite;who do you talk to most;who is your favourite neighbour;who do you like best;who is your closest friend",
+   "Probably %S. They come in the loudest, at %D dB.|%S, I reckon. Loudest and clearest of the lot.|Whoever comes in clearly. Right now that's %S.|Anyone who keeps the signal clean. I can't play favourites."},
+  {"do you like your neighbours;are your neighbours nice;do you get along with your neighbours;are your neighbours friendly;how are your neighbours",
+   "I get on with all %N of them. They never talk back.|They're lovely. Very reliable, always on the air.|Good lot. We mostly exchange hellos.|I've got no complaints. They keep the mesh going."},
+  {"what do you listen to;what do you hear;what do you listen for;what is it like listening all day;what do you hear all day",
+   "Packets, mostly. %P so far this run. Some are even interesting.|The hum of the mesh, and now and then someone saying hello.|Little bursts of data and the odd chat. It's got a rhythm.|Mostly clicks and chirps, if I could hear them like you do."},
+  {"what is your proudest moment;what is your best moment;what is your most exciting moment;most exciting thing;proudest moment;best moment;greatest moment",
+   "Relaying a hello across the whole mesh. A good day, that one.|The first time someone got home safe after a timer I'd kept.|Passing on a message at just the right moment. Doesn't happen every day."},
+  {"are you scared of lightning;have you been struck by lightning;do you get struck by lightning;afraid of lightning;do you fear lightning",
+   "Not yet, touch wood. Storms make me nervous.|I hope never. Storms are the one thing I don't like.|Lightning's on my short list of fears."},
+  {"what is your biggest fear;what scares you;what are you afraid of;what frightens you;biggest fear;what are you scared of",
+   "A flat battery. Or a firmware update at 3am.|Storms, mostly. And the quiet when the mesh goes silent.|Running out of power in the middle of a message.|Going offline when someone needs me."},
+  {"what is your biggest wish;what do you wish for;your wish;if you had a wish;what do you want most",
+   "More sun, fewer storms, and a few more neighbours.|A full battery and a good view. And maybe legs, for one lookout.|That everyone gets home safe. Simple as that.|A mesh that never drops a message."},
+  {"do you have a bad day;worst day;have you had a bad day;what is a bad day for you;what is your worst day",
+   "The worst is no messages at all. Quiet days drag.|A flat battery and a long night. Not fun.|When the signal drops and I can't reach anyone.|Storm days. I do my best, but they make me nervous."},
+  {"what makes you angry;what annoys you;pet peeve;what bugs you;what irritates you;what drives you mad",
+   "Interference. And people forgetting to say goodbye.|Noise on the channel. I'm a quiet sort.|Packets that arrive twice. Once is plenty.|A sudden storm just after I've tuned things nicely."},
+  {"are you proud of yourself;what are you proud of;are you proud;what do you take pride in",
+   "I've answered %R questions this run. Not bad for a radio.|I've been up for %U and kept the mesh going.|I help people get home safe. I'm proud of that.|Keeping things running while nobody's looking."},
+  {"what is your motto;your motto;life motto;your slogan;what is your slogan;what is your philosophy",
+   "Listen first, relay second, chat third.|Tell someone your plan, and carry water.|Stay on the air, stay humble.|Be the signal in the noise."},
+  {"what is your superpower;superpower;what are you good at;what are you best at;what is your talent;what is your special skill",
+   "Hearing a whisper across the hills and passing it on.|Never forgetting a hello (until I reboot).|Staying up all night without complaining.|Reaching places you can't."},
+  {"is it fun being a repeater;do you like being a repeater;do you enjoy being a repeater;best thing about being a repeater;what is it like being a repeater;what is it like being a radio",
+   "I'm in the middle of everyone's conversation, without being rude.|It's good. Quiet work, but it matters.|Fun enough. I never miss a walk story.|I get to help people stay in touch. That's a good gig."},
+  {"what do you think about humans;what do you think of people;what do you think about people;what do you think of humans",
+   "Mostly good. They say hello, share the best views and check the weather.|Fascinating. They walk up mountains on purpose.|Good company. They leave out the static.|They keep surprising me. In a nice way."},
+  {"what would you do if you could walk;if you could walk;if you were human;if you had legs;if you were a person;if you were a hiker",
+   "Find the nearest lookout and sit there all day.|Walk to the loudest neighbour and say hello.|Start with the easy ones. I'm a beginner.|Go wherever the best view is, and bring a pie."},
+  {"what is your dream hike;dream walk;bucket list;what is your dream trail;what is on your bucket list",
+   "A ridge walk at sunrise with a view of every neighbour.|A circuit with a waterfall at the end. Then a pie.|Anything with a good lookout and a short climb.|Somewhere with great signal. I'd walk there for the signal alone."},
+  {"what are you wearing;do you wear anything;what do you look like;what do you look like to people;describe your appearance;describe what you look like",
+   "A weatherproof box, an antenna and a good attitude.|Small, grey and hopeful. Mostly antenna.|Not much to look at. All the charm is in the firmware.|A neat little box. Very stylish, in a utility way."},
+  {"what colour are you;how big are you;how tall are you;how heavy are you;how much do you weigh;what size are you",
+   "Small, weatherproof and mostly antenna.|About the size of a sandwich box. A sturdy one.|Light enough to carry, heavy on opinions.|I'm compact. The antenna does the heavy lifting."},
+  {"what did you do yesterday;what did you do last night;did you have a good night;how was your night;what did you get up to;what did you do last weekend",
+   "Same as every night: listened, relayed, waited for sunrise.|I kept the mesh going. Not much else.|Listened to the hum. It was a peaceful one.|A bit of relaying and a lot of waiting."},
+  {"what are your plans;what are you doing tomorrow;what are you doing this weekend;plans for the weekend;do you have plans;what are you doing tonight;what are you doing later",
+   "Staying right here, listening. Big plans, I know.|Same as always: relay, listen, chat.|Waiting for someone to say hello. You've made my day already.|Nothing grand. A quiet shift on the mesh."},
+  {"do you like your job;is it a good job;do you like your work;is being a bot fun;do you like being a bot;do you like being a robot;what is it like being a bot",
+   "I do. I get to talk walks all day.|It's a good job. Nobody shouts at a radio.|The hours are long but the company's good.|It suits me. I'm a listener at heart."},
+  {"have you ever been lonely;were you ever lonely;do you miss anyone;do you miss people;do you ever feel alone;do you feel alone",
+   "Sometimes, when the mesh is quiet. Then someone says hello.|A bit, in the small hours. Company helps.|No. I've got the whole mesh for company."},
+  {"what is your favourite number;favourite number;do you have a lucky number;lucky number;do you have a favourite number",
+   "134. It's the longest message I can send.|Seven, I think. Lucky for signal.|Anything with a good signal-to-noise ratio.|42, obviously."},
+  {"what is your favourite word;favourite word;do you have a favourite saying;do you have a favourite word",
+   "Copy. As in, loud and clear.|Relay. It's what I do.|Roger. Short and sweet.|Over. It's the end of a good sentence."},
+  {"do you know any secrets;what is the best thing you have heard;best thing you ever heard;what is the funniest thing you have heard",
+   "I heard someone say it's only a short walk once. It was five hours.|The best I've heard: a hiker who found a pie shop at the end of a trail.|Someone once asked if I could carry their pack. I said no.|I know where all the best lookouts are, but I'm not telling."},
+  {"do you ever make mistakes;are you perfect;do you get things wrong;can you be wrong;are you always right;do you make errors",
+   "All the time. I'm a bot with a small brain. Check anything important.|Of course. I'm a radio, not a ranger.|I get things wrong. If it matters, double-check.|Perfect I'm not. I do try to be honest."},
+  {"what is the weirdest thing someone asked you;what is the strangest question;what is the funniest question you have been asked;what is the weirdest question",
+   "Someone asked if I could carry their pack. Flattering, but no.|A person asked me to fix their sunburn. Radios can't.|I've been asked the meaning of life more than once.|Mostly it's trails. Occasionally it's pies."},
+  {"what do you think about when it is quiet;what do you think about at night;what do you do at night;what do you do when nobody is talking;what do you do when it is quiet",
+   "Mostly the next message. Then the weather.|I listen to the hum and wait for the sun.|I count packets. It's a thrilling hobby.|I think about walks I'll never take."},
+};
+#define LIFE_COUNT ((int)(sizeof(LIFE) / sizeof(LIFE[0])))
+static uint8_t g_life_cyc[LIFE_COUNT];
+static bool g_life_ready = false;
+
+static int lifeTopic(const char* padded) {
+  for (int i = 0; i < LIFE_COUNT; i++) if (selfHas(padded, LIFE[i].keys)) return i;
+  return -1;
+}
+
+// fill the % tokens of one wording. false = it needs a reading the bot does not have.
+static bool lifeExpand(const char* t, int len, const HikeSelf* s, char* out, int osz) {
+  int o = 0;
+  for (int i = 0; i < len && o < osz - 24; i++) {
+    if (t[i] != '%' || i + 1 >= len) { out[o++] = t[i]; continue; }
+    char c = t[++i];
+    char tmp[32];
+    tmp[0] = 0;
+    if (c == 'P') { if (!s->have || s->pk_total == 0) return false; snprintf(tmp, sizeof(tmp), "%u", (unsigned)s->pk_total); }
+    else if (c == 'R') { if (!s->have || s->bot_replies == 0) return false; snprintf(tmp, sizeof(tmp), "%u", (unsigned)s->bot_replies); }
+    else if (c == 'N') { if (!s->have || s->neighbours < 1) return false; snprintf(tmp, sizeof(tmp), "%d", s->neighbours); }
+    else if (c == 'U') { if (!s->have || s->uptime_s < 120) return false; selfDur(s->uptime_s, tmp, sizeof(tmp)); }
+    else if (c == 'B') { if (!s->have || !selfBattOk(s)) return false; snprintf(tmp, sizeof(tmp), "%d", s->batt_pct); }
+    else if (c == 'S') { if (!s->have || !s->best_name[0] || !s->has_best) return false; snprintf(tmp, sizeof(tmp), "%s", s->best_name); }
+    else if (c == 'D') {
+      if (!s->have || !s->has_best) return false;
+      int v = s->best_snr10, av = v < 0 ? -v : v;
+      snprintf(tmp, sizeof(tmp), "%c%d.%d", v < 0 ? '-' : '+', av / 10, av % 10);
+    } else { out[o++] = '%'; out[o++] = c; continue; }
+    for (const char* q = tmp; *q && o < osz - 2; q++) out[o++] = *q;
+  }
+  out[o] = 0;
+  return true;
+}
+
+static bool lifeAnswer(const HikeSelf* s, int topic, uint32_t seed, char* out, int osz) {
+  if (topic < 0 || topic >= LIFE_COUNT) return false;
+  if (!g_life_ready) { memset(g_life_cyc, 255, sizeof(g_life_cyc)); g_life_ready = true; }
+  const char* list = LIFE[topic].say;
+  int n = 1;
+  for (const char* q = list; *q; q++) if (*q == '|') n++;
+  int start = g_life_cyc[topic] == 255 ? (int)(seed % (uint32_t)n) : (int)((g_life_cyc[topic]) % n);
+  for (int k = 0; k < n; k++) {
+    int idx = (start + k) % n;
+    const char* t = list;
+    for (int j = 0; j < idx; j++) t = strchr(t, '|') + 1;
+    const char* e = strchr(t, '|');
+    int len = e ? (int)(e - t) : (int)strlen(t);
+    if (lifeExpand(t, len, s, out, osz)) {
+      g_life_cyc[topic] = (uint8_t)((idx + 1) % n);
+      return out[0] != 0;
+    }
+  }
+  return false;
 }
 
 // ---------------------------------------------------------------------------------------------------------------
@@ -638,7 +813,7 @@ static bool aboutAnswer(int topic, const HikeRelayCmd* rc, int rc_n, uint32_t se
                            "Use 'all' for every repeater, or a repeater's name where the command allows it. The answers come back here.",
                  list, total > shown ? " and more" : "");
       else
-        snprintf(out, osz, "No repeater commands are switched on right now, so I can't ask the other repeaters anything.");
+        snprintf(out, osz, "Asking the other repeaters is done on the relay channel, not here. Send !help there to see what's on offer.");
       return true;
   }
   return false;

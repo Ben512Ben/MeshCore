@@ -1,7 +1,8 @@
 // RemindBot.h - reminders for TrailBot ("remind me at 10am on Saturday to take my hiking boots").
 //
 // Pure functions with no mesh, radio or Arduino calls, so they can be tested on a computer.
-//   - the reminder table: ONE reminder per person, REM_MAX reminders in all, RAM only (lost on reboot, like the hike timers)
+//   - the reminder table: up to REM_PER_PERSON (3) reminders per person, REM_MAX (60) in all, RAM only (lost on reboot, like the hike timers).
+//     The table lives in PSRAM (PsBuf.h), made the first time it is used
 //   - remindFormat(): the text posted when a reminder is due:  @[Ann] reminder: take my hiking boots
 //   - remindSleepStep(): the decision the repeater's main loop takes about reminders and sleep (post it, wake the radio early,
 //     go back to sleep), as a pure function so the logic can be simulated
@@ -14,8 +15,10 @@
 #include <stdio.h>
 #include <stdint.h>
 #include <string.h>
+#include "PsBuf.h"
 
-#define REM_MAX          20              // reminders in all (one per person)
+#define REM_MAX          60              // reminders in all
+#define REM_PER_PERSON   3               // reminders one person can have at a time
 #define REM_TEXT_MAX     60              // characters of reminder text kept
 #define REM_NAME_MAX     32              // characters of the sender's name kept (for the @[name] mention)
 #define REM_MAX_AHEAD_S  (7L * 86400L)   // a reminder can be set at most 7 days ahead
@@ -31,18 +34,61 @@ struct RemindItem {
   char text[REM_TEXT_MAX + 1];
 };
 
-static RemindItem g_rem[REM_MAX];
+static RemindItem* g_rem = NULL;   // REM_MAX entries in PSRAM
+static int g_rem_n = 0;
+static RemindItem* g_rem_last = NULL;   // the reminder remindAdd made last
+
+static void remEnsure() {
+  if (g_rem) return;
+  g_rem = (RemindItem*)psBuf(sizeof(RemindItem) * REM_MAX);
+  g_rem_n = REM_MAX;
+  if (!g_rem) {   // out of memory: keep running with a few
+    static RemindItem spare[4];
+    g_rem = spare;
+    g_rem_n = 4;
+  }
+}
 
 static int remindCount() {
+  remEnsure();
   int n = 0;
-  for (int i = 0; i < REM_MAX; i++) if (g_rem[i].id != 0) n++;
+  for (int i = 0; i < g_rem_n; i++) if (g_rem[i].id != 0) n++;
   return n;
 }
 
-static RemindItem* remindFor(uint16_t id) {
+static int remindCountFor(uint16_t id) {
+  remEnsure();
   if (id == 0) id = 1;
-  for (int i = 0; i < REM_MAX; i++) if (g_rem[i].id == id) return &g_rem[i];
+  int n = 0;
+  for (int i = 0; i < g_rem_n; i++) if (g_rem[i].id == id) n++;
+  return n;
+}
+
+// this person's n-th reminder (0 = the soonest). NULL if they do not have that many.
+static RemindItem* remindNth(uint16_t id, int n) {
+  remEnsure();
+  if (id == 0) id = 1;
+  RemindItem* done[REM_PER_PERSON + 1];
+  int got = 0;
+  for (int round = 0; round <= n; round++) {
+    RemindItem* best = NULL;
+    for (int i = 0; i < g_rem_n; i++) {
+      if (g_rem[i].id != id) continue;
+      bool taken = false;
+      for (int k = 0; k < got; k++) if (done[k] == &g_rem[i]) taken = true;
+      if (taken) continue;
+      if (!best || g_rem[i].due < best->due) best = &g_rem[i];
+    }
+    if (!best) return NULL;
+    done[got++] = best;
+    if (got > REM_PER_PERSON) return NULL;
+    if (round == n) return best;
+  }
   return NULL;
+}
+
+static RemindItem* remindFor(uint16_t id) {   // the soonest one
+  return remindNth(id, 0);
 }
 
 // copy up to max bytes of s (len bytes) without cutting a UTF-8 character in half. Control characters become spaces. If
@@ -74,11 +120,18 @@ static bool remindCopy(char* dst, int max, const char* s, int len, bool drop_bra
   return cut;
 }
 
-// 0 = added, 1 = this person already has a reminder, 2 = the table is full. *cut = the text was shortened.
+// 0 = added, 1 = this person already has REM_PER_PERSON reminders, 2 = the table is full, 3 = the same reminder is already set.
+// *cut = the text was shortened. The new reminder is in g_rem_last.
 static int remindAdd(uint16_t id, const char* name, int nlen, const char* text, uint32_t due, bool* cut) {
+  remEnsure();
   if (id == 0) id = 1;
-  if (remindFor(id)) return 1;
-  for (int i = 0; i < REM_MAX; i++) {
+  if (remindCountFor(id) >= REM_PER_PERSON) return 1;
+  char want[REM_TEXT_MAX + 1];
+  remindCopy(want, REM_TEXT_MAX, text, (int)strlen(text), false);
+  for (int i = 0; i < g_rem_n; i++) {   // the same words at (nearly) the same time
+    if (g_rem[i].id == id && strcmp(g_rem[i].text, want) == 0 && (g_rem[i].due > due ? g_rem[i].due - due : due - g_rem[i].due) < 60) return 3;
+  }
+  for (int i = 0; i < g_rem_n; i++) {
     if (g_rem[i].id != 0) continue;
     RemindItem* r = &g_rem[i];
     memset(r, 0, sizeof(*r));
@@ -86,29 +139,48 @@ static int remindAdd(uint16_t id, const char* name, int nlen, const char* text, 
     r->due = due;
     remindCopy(r->name, REM_NAME_MAX, name, nlen, true);
     *cut = remindCopy(r->text, REM_TEXT_MAX, text, (int)strlen(text), false);
+    g_rem_last = r;
     return 0;
   }
   return 2;
 }
 
-static bool remindCancel(uint16_t id) {
-  RemindItem* r = remindFor(id);
+// cancel this person's n-th reminder (0 = the soonest)
+static bool remindCancelNth(uint16_t id, int n) {
+  RemindItem* r = remindNth(id, n);
   if (!r) return false;
   memset(r, 0, sizeof(*r));
   return true;
 }
 
+// cancel all of this person's reminders; returns how many
+static int remindCancelAll(uint16_t id) {
+  remEnsure();
+  if (id == 0) id = 1;
+  int n = 0;
+  for (int i = 0; i < g_rem_n; i++) {
+    if (g_rem[i].id == id) { memset(&g_rem[i], 0, sizeof(g_rem[i])); n++; }
+  }
+  return n;
+}
+
+static bool remindCancel(uint16_t id) {   // kept for older callers: the soonest one
+  return remindCancelNth(id, 0);
+}
+
 // reminders more than REM_LATE_DROP_S past their time are removed without being posted
 static void remindPurge(uint32_t now) {
-  for (int i = 0; i < REM_MAX; i++) {
+  remEnsure();
+  for (int i = 0; i < g_rem_n; i++) {
     if (g_rem[i].id != 0 && now > g_rem[i].due && (long)(now - g_rem[i].due) > REM_LATE_DROP_S) memset(&g_rem[i], 0, sizeof(g_rem[i]));
   }
 }
 
 // the earliest due time of any reminder, 0 if there is none
 static uint32_t remindNextDue() {
+  remEnsure();
   uint32_t best = 0;
-  for (int i = 0; i < REM_MAX; i++) {
+  for (int i = 0; i < g_rem_n; i++) {
     if (g_rem[i].id != 0 && (best == 0 || g_rem[i].due < best)) best = g_rem[i].due;
   }
   return best;
@@ -118,7 +190,7 @@ static uint32_t remindNextDue() {
 static bool remindTakeDue(uint32_t now, RemindItem* out) {
   remindPurge(now);
   int best = -1;
-  for (int i = 0; i < REM_MAX; i++) {
+  for (int i = 0; i < g_rem_n; i++) {
     if (g_rem[i].id != 0 && g_rem[i].due <= now && (best < 0 || g_rem[i].due < g_rem[best].due)) best = i;
   }
   if (best < 0) return false;

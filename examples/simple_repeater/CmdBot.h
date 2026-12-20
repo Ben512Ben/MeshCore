@@ -33,6 +33,7 @@
  * sentence, and a keyword of 5 or more letters may have one typo ("batery", "lowset", "neigbours").
  */
 
+#include "PsBuf.h"
 #include <stdio.h>
 #include <string.h>
 #include <stdint.h>
@@ -87,7 +88,12 @@ struct CbRep {
   uint8_t sk;
 };
 
-static CbRep g_cb[CB_MAX];
+static CbRep* g_cb_p = NULL;   // the ledger lives in PSRAM (PsBuf.h)
+static inline CbRep* cbArr() {
+  if (!g_cb_p) g_cb_p = (CbRep*)psBuf(sizeof(CbRep) * CB_MAX);
+  return g_cb_p;
+}
+#define g_cb (cbArr())
 static struct {
   bool open, all, poisoned;
   uint32_t until;

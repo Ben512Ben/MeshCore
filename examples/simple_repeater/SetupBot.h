@@ -19,7 +19,7 @@
 
 // what was running: saved to flash on every change, read back by "!setup last". The beacon is never part of it.
 enum { SUF_BOT = 1, SUF_TEST = 2, SUF_CALC = 4, SUF_WIFI = 8, SUF_POLL = 16, SUF_CHANALLOW = 32,
-       SUF_HOPAUTO = 64, SUF_SLEEPAUTO = 128, SUF_ALERTS = 256 };
+       SUF_HOPAUTO = 64, SUF_SLEEPAUTO = 128, SUF_ALERTS = 256, SUF_RELAYCH = 512 };
 struct SetupState {
   uint32_t magic;
   uint16_t flags;
@@ -31,7 +31,7 @@ struct SetupState {
 };
 #define SU_STATE_MAGIC 0x31505553UL   // "SUP1"
 
-enum { SUI_BOT = 0, SUI_TEST, SUI_CALC, SUI_WIFI, SUI_POLL, SUI_BEACON, SUI_RELAY,
+enum { SUI_BOT = 0, SUI_TEST, SUI_CALC, SUI_WIFI, SUI_POLL, SUI_BEACON, SUI_RELAYCH, SUI_RELAY,
        SUI_CHANALLOW, SUI_FILTER, SUI_NAME, SUI_HOP, SUI_SLEEP, SUI_ALERTS, SUI_COUNT };
 
 class SetupHost {
@@ -47,7 +47,7 @@ public:
 };
 
 static const char* const su_title[SUI_COUNT] = { "HikeBot", "test channels", "calculator", "WiFi", "auto poll", "beacon",
-  "relay commands", "channel allow", "filter channels", "name blocking", "hop blocking", "auto-sleep", "neighbour alerts" };
+  "relay channel", "relay commands", "channel allow", "filter channels", "name blocking", "hop blocking", "auto-sleep", "neighbour alerts" };
 
 static bool suWord(const char* a, const char* w) {   // same word, ignoring case
   while (*a && *w) {
@@ -64,7 +64,7 @@ static bool suItemByName(const char* n, int* first, int* last) {
   static const struct { const char* n; int a, b; } t[] = {
     {"hikebot", SUI_BOT, SUI_BOT}, {"botchan", SUI_BOT, SUI_BOT}, {"test", SUI_TEST, SUI_TEST}, {"testchan", SUI_TEST, SUI_TEST},
     {"calc", SUI_CALC, SUI_CALC}, {"calcchan", SUI_CALC, SUI_CALC}, {"wifi", SUI_WIFI, SUI_WIFI}, {"poll", SUI_POLL, SUI_POLL},
-    {"beacon", SUI_BEACON, SUI_BEACON}, {"relay", SUI_RELAY, SUI_RELAY}, {"chanallow", SUI_CHANALLOW, SUI_CHANALLOW},
+    {"beacon", SUI_BEACON, SUI_BEACON}, {"relay", SUI_RELAYCH, SUI_RELAY}, {"relaychan", SUI_RELAYCH, SUI_RELAYCH}, {"chanallow", SUI_CHANALLOW, SUI_CHANALLOW},
     {"filterchan", SUI_FILTER, SUI_FILTER}, {"blockname", SUI_NAME, SUI_NAME}, {"blockhop", SUI_HOP, SUI_HOP},
     {"filters", SUI_CHANALLOW, SUI_HOP}, {"sleep", SUI_SLEEP, SUI_SLEEP}, {"alerts", SUI_ALERTS, SUI_ALERTS} };
   for (size_t i = 0; i < sizeof(t) / sizeof(t[0]); i++) {
@@ -104,6 +104,7 @@ class SetupBot {
         if (it == SUI_TEST) snprintf(q, sizeof(q), "Send test channel %d key: !#name or !key", p.slot);
         else if (it == SUI_WIFI) snprintf(q, sizeof(q), "Send the WiFi network name, starting with !");
         else if (it == SUI_BEACON) snprintf(q, sizeof(q), "Send beacon channel: !#name or !key");
+        else if (it == SUI_RELAYCH) snprintf(q, sizeof(q), "Send relay channel key: !#name or !key (relay commands work only there)");
         else if (it == SUI_CHANALLOW) snprintf(q, sizeof(q), "Extra channel to allow: !#name, !2-char hash, or !none");
         else snprintf(q, sizeof(q), "Send %s key: !#name or !key", t);
         break;
@@ -114,7 +115,7 @@ class SetupBot {
       case S_SECS: snprintf(q, sizeof(q), "Beacon every how many seconds? !1 to !86400"); break;
       case S_CLEAR: snprintf(q, sizeof(q), "%s: %d saved. Clear them? !yes / !no", t, h->suSaved(it, 0)); break;
       case S_LIST:
-        if (it == SUI_RELAY) snprintf(q, sizeof(q), "Add relay: !<command> [arg] <all|named|both>, or !done");
+        if (it == SUI_RELAY) snprintf(q, sizeof(q), "Add relay (works on the relay channel only): !<command> [arg] <all|named|both>, or !done");
         else if (it == SUI_FILTER) snprintf(q, sizeof(q), "Add filter channel: !#name or !key, or !done");
         else if (it == SUI_NAME) snprintf(q, sizeof(q), "Block a sender: !name (end with * for a prefix), or !done");
         else snprintf(q, sizeof(q), "Block a repeater: !id (2, 4 or 6 hex), or !done");
@@ -123,6 +124,7 @@ class SetupBot {
         if (it == SUI_TEST) snprintf(q, sizeof(q), "Activate test channels? !yes / !no");
         else if (it == SUI_POLL || it == SUI_SLEEP || it == SUI_ALERTS || it == SUI_WIFI) snprintf(q, sizeof(q), "Turn %s on? !yes / !no", t);
         else if (it == SUI_HOP) snprintf(q, sizeof(q), "Turn automatic hop blocking on? !yes / !no");
+        else if (it == SUI_RELAYCH) snprintf(q, sizeof(q), "Activate the relay channel? !yes / !no");
         else snprintf(q, sizeof(q), "Activate %s? !yes / !no", t);
         break;
     }
@@ -160,7 +162,7 @@ class SetupBot {
   // the first question after "yes, set this item up"
   void enter() {
     int it = p.item;
-    if (it == SUI_BOT || it == SUI_CALC || it == SUI_WIFI || it == SUI_BEACON || it == SUI_CHANALLOW) go(h->suSaved(it, 0) ? S_CHANGE : S_VALUE, 0);
+    if (it == SUI_BOT || it == SUI_CALC || it == SUI_RELAYCH || it == SUI_WIFI || it == SUI_BEACON || it == SUI_CHANALLOW) go(h->suSaved(it, 0) ? S_CHANGE : S_VALUE, 0);
     else if (it == SUI_TEST) go(h->suSaved(it, 1) ? S_CHANGE : S_VALUE, 1);
     else if (it == SUI_RELAY || it == SUI_FILTER || it == SUI_NAME || it == SUI_HOP) go(h->suSaved(it, 0) ? S_CLEAR : S_LIST, 0);
     else go(S_ON, 0);
@@ -218,7 +220,7 @@ class SetupBot {
       case S_MSG_CHANGE: go(yes ? S_MSG : S_SECS, 0); break;
       case S_CLEAR:
         if (yes) {
-          const char* c = it == SUI_RELAY ? "botchan relay clear" : it == SUI_FILTER ? "filterchan clear all"
+          const char* c = it == SUI_RELAY ? "relaychan relay clear" : it == SUI_FILTER ? "filterchan clear all"
                           : it == SUI_NAME ? "blockname clear" : "blockhop clear";
           if (!run("%s", c)) return;
         }
@@ -228,6 +230,7 @@ class SetupBot {
         if (it == SUI_BOT) { if (!run("botchan %s", yes ? "on" : "off")) return; }
         else if (it == SUI_TEST) { if (!run("testchan %s", yes ? "on" : "off")) return; }
         else if (it == SUI_CALC) { if (!run("calcchan %s", yes ? "on" : "off")) return; }
+        else if (it == SUI_RELAYCH) { if (!run("relaychan %s", yes ? "on" : "off")) return; }
         else if (it == SUI_BEACON) {
           if (yes) {
             char n[12];
@@ -253,6 +256,7 @@ class SetupBot {
       case S_VALUE:
         if (it == SUI_BOT) { if (run("botchan set %s", v)) go(S_ON, 0); }
         else if (it == SUI_CALC) { if (run("calcchan set %s", v)) go(S_ON, 0); }
+        else if (it == SUI_RELAYCH) { if (run("relaychan set %s", v)) go(S_ON, 0); }
         else if (it == SUI_TEST) {
           snprintf(slot_fmt, sizeof(slot_fmt), "testchan set %d %%s", p.slot);
           if (run(slot_fmt, v)) testAfter(p.slot);
@@ -282,7 +286,7 @@ class SetupBot {
         break;
       }
       case S_LIST: {
-        const char* f = it == SUI_RELAY ? "botchan relay add %s" : it == SUI_FILTER ? "filterchan set %s"
+        const char* f = it == SUI_RELAY ? "relaychan relay add %s" : it == SUI_FILTER ? "filterchan set %s"
                         : it == SUI_NAME ? "blockname add %s" : "blockhop add %s";
         if (run(f, v)) { lead = "Added. "; question(); }
         break;

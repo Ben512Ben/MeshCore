@@ -15,6 +15,7 @@
 // (dropped after CV_CONFIRM_S), a question about which of two similar names was meant, and a request that failed (so "yes" /
 // "try again" / "later" / "try Koala instead" work).
 // ---------------------------------------------------------------------------------------------------------------
+#include "PsBuf.h"
 #include <stdint.h>
 #include <stddef.h>
 #include <string.h>
@@ -40,7 +41,12 @@ struct CvMem {
   uint8_t need_vt;       // CVS_NEEDVAL: what kind of value is asked for
 };
 
-static CvMem g_cv[CV_PEOPLE];
+static CvMem* g_cv_p = NULL;   // per-person memory lives in PSRAM (PsBuf.h)
+static inline CvMem* cvMemArr() {
+  if (!g_cv_p) g_cv_p = (CvMem*)psBuf(sizeof(CvMem) * CV_PEOPLE);
+  return g_cv_p;
+}
+#define g_cv (cvMemArr())
 
 // ---------------------------------------------------------------------------------------------------------------
 // text helpers
@@ -275,7 +281,13 @@ static const char* CV_NO = "no|nope|nah|cancel|stop|abort|dont|never mind|neverm
 // ---------------------------------------------------------------------------------------------------------------
 // repeater names
 
-static char g_cv_nt[CV_NAMES_MAX][CV_NAME_TOKS][CV_TOK_LEN];
+typedef char CvNameToks[CV_NAME_TOKS][CV_TOK_LEN];
+static CvNameToks* g_cv_nt_p = NULL;   // the repeater name tokens live in PSRAM (PsBuf.h)
+static inline CvNameToks* cvNtArr() {
+  if (!g_cv_nt_p) g_cv_nt_p = (CvNameToks*)psBuf(sizeof(CvNameToks) * CV_NAMES_MAX);
+  return g_cv_nt_p;
+}
+#define g_cv_nt (cvNtArr())
 static uint8_t g_cv_nn[CV_NAMES_MAX];
 
 static void cvPrepNames(const char* const* names, int nn) {
