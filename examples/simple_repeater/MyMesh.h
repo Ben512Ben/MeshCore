@@ -75,7 +75,6 @@ struct NeighbourInfo {
   uint32_t advert_timestamp;
   uint32_t heard_timestamp;
   int8_t snr; // multiplied by 4, user should divide to get float value
-  char name[20]; // the name from its advert ("" = not known), for the bot's "who is your loudest neighbour?"
 };
 
 #ifndef FIRMWARE_BUILD_DATE
@@ -112,7 +111,6 @@ struct NeighbourInfo {
 #define TEST_KEY_FILE "/test_key" // #test channel keys ('testchan'): TEST_CH_MAX records of 33 bytes, same layout as /chan_key
 #define TEST_CH_MAX  3            // most test channels at once (one on/off switch for all of them)
 #define CALC_KEY_FILE "/calc_key" // calculator channel key ('calcchan'): same layout as /bot_key
-#define RELAY_KEY_FILE "/relay_key" // relay channel key ('relaychan'): same layout as /bot_key
 #define BOT_MSG_MAX  134          // trail bot: max bytes of a message INCLUDING "<node name>: "
 #define BOT_Q_MAX    4            // trail bot: most messages one request can produce
 #define BOT_ANS_MAX  3            // trail bot: answers waiting to be sent at once (a request is ignored when the queue is full)
@@ -123,7 +121,7 @@ struct NeighbourInfo {
 #define SLEEPOFF_WAIT_MS    (65UL * 60UL * 1000UL)    // wait this long for the repeater to be awake (one full cycle and a margin)
 #define SLEEPOFF_RETRY_MS   60000UL                   // send once more in the same awake window if it did not answer
 #define SLEEPOFF_QUIET_MS   (5UL * 60UL * 1000UL)     // after sending in a window, wait for the next window
-#define BOT_RELAY_CMD_MAX   10    // relay channel: commands on the relay list ('relaychan relay add')
+#define BOT_RELAY_CMD_MAX   10    // trail bot relay: commands on the relay list ('botchan relay add')
 #define BOT_RELAY_REPLIES   10    // relay: most repeater replies kept for one relay
 #define BOT_RELAY_NAME_MAX  31    // relay: repeater name length kept (same as a node name)
 #define BOT_RELAY_TEXT_MAX  96    // relay: reply text kept per repeater (longer replies are cut)
@@ -139,7 +137,6 @@ struct NeighbourInfo {
 #define BOT_CH_BOT   0            // which channel a request came from / a reply goes to
 #define BOT_CH_TEST  1            // test channel slot i (0 to TEST_CH_MAX-1) is channel BOT_CH_TEST + i
 #define BOT_CH_CALC  (BOT_CH_TEST + TEST_CH_MAX)   // the calculator channel ('calcchan'): answers only maths and unit conversions
-#define BOT_CH_RELAY (BOT_CH_CALC + 1)             // the relay channel ('relaychan'): the only place relay commands are accepted
 
 #define PACKET_LOG_FILE  "/packet_log"
 
@@ -247,12 +244,6 @@ class MyMesh : public mesh::Mesh, public CommonCLICallbacks, public SetupHost {
   uint8_t calc_key_len;
   mesh::GroupChannel calc_chan;
   uint32_t calc_replies;
-  // relay channel ('relaychan'): its own key. Relay commands ("!ver all") are accepted ONLY here, never on the bot or test channels,
-  // and nothing else is read on it except "!help" / "!relay". Off after every boot, uses no memory slot, shares the reply queue.
-  bool relay_key_set, relay_on;
-  uint8_t relay_key_len;
-  mesh::GroupChannel relay_chan;
-  uint32_t relay_replies;
   // reply queue shared by both channels: up to BOT_ANS_MAX answers, each of up to BOT_Q_MAX messages, sent oldest first
   char bot_q[BOT_FIFO_MAX][BOT_MSG_MAX + 1];   // messages waiting to be posted
   uint8_t bot_q_n;                          // messages waiting (0 = nothing queued)
@@ -268,7 +259,7 @@ class MyMesh : public mesh::Mesh, public CommonCLICallbacks, public SetupHost {
   BotCooldown bot_cd[BOT_CD_MAX];
   uint32_t bot_replies;
 
-  // relay ('relaychan relay'): a "!<command> <target>" on the RELAY channel is posted as "<command target>" on the command
+  // relay ('botchan relay'): a "!<command> <target>" on the bot or a test channel is posted as "<command target>" on the command
   // channel; the replies are collected and posted back, each with its repeater's name. One relay at a time. RAM only.
   struct RelayCmd {
     char word[BOT_RELAY_WORD_MAX + 1];
@@ -491,7 +482,7 @@ class MyMesh : public mesh::Mesh, public CommonCLICallbacks, public SetupHost {
   ESPNowBridge bridge;
 #endif
 
-  bool putNeighbour(const mesh::Identity& id, uint32_t timestamp, float snr, const char* name = NULL);   // returns true when the repeater is a new neighbour (item 53)
+  bool putNeighbour(const mesh::Identity& id, uint32_t timestamp, float snr);   // returns true when the repeater is a new neighbour (item 53)
   uint8_t handleLoginReq(const mesh::Identity& sender, const uint8_t* secret, uint32_t sender_timestamp, const uint8_t* data, bool is_flood);
   bool handleSleepCommands(uint32_t sender_timestamp, char* command, char* reply);
   bool handleSleepCommandsInner(uint32_t sender_timestamp, char* command, char* reply);
@@ -526,10 +517,6 @@ class MyMesh : public mesh::Mesh, public CommonCLICallbacks, public SetupHost {
   void saveCalcKey();
   void loadCalcKey();
   void calcChanCommand(const char* sub, char* reply);
-  void saveRelayKey();
-  void loadRelayKey();
-  void relayChanCommand(const char* sub, char* reply);   // relaychan [get]|set|clear|on|off|say|relay ...
-  void relayHelp(uint16_t who, uint8_t ch);              // "!help" / "!relay" on the relay channel: the commands that work right now
   void handleBotMessage(const char* text, int hops, float snr, int rssi, uint8_t ch);
   bool postBotMessage(const char* text, uint8_t ch);
   void botService();

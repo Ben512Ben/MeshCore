@@ -121,7 +121,7 @@ static uint32_t cmdbotNow() {
 
 #define LAZY_CONTACTS_WRITE_DELAY    5000
 
-bool MyMesh::putNeighbour(const mesh::Identity &id, uint32_t timestamp, float snr, const char* name) {
+bool MyMesh::putNeighbour(const mesh::Identity &id, uint32_t timestamp, float snr) {
 #if MAX_NEIGHBOURS // check if neighbours enabled
   // find existing neighbour, else use least recently updated
   uint32_t oldest_timestamp = 0xFFFFFFFF;
@@ -143,16 +143,10 @@ bool MyMesh::putNeighbour(const mesh::Identity &id, uint32_t timestamp, float sn
   }
 
   // update neighbour info
-  if (!known) neighbour->name[0] = 0;   // a recycled slot must not keep the old repeater's name
   neighbour->id = id;
   neighbour->advert_timestamp = timestamp;
   neighbour->heard_timestamp = getRTCClock()->getCurrentTime();
   neighbour->snr = (int8_t)(snr * 4);
-  if (name && name[0]) {   // the name from its advert (printable characters only)
-    int k = 0;
-    for (; name[k] && k < (int)sizeof(neighbour->name) - 1; k++) neighbour->name[k] = (name[k] >= 32 && name[k] < 127) ? name[k] : '?';
-    neighbour->name[k] = 0;
-  }
   if (!known) {   // item 53: a repeater that was not in the table
     neighbourAlert(id, neighbour->snr);
     return true;
@@ -754,7 +748,7 @@ void MyMesh::onAdvertRecv(mesh::Packet *packet, const mesh::Identity &id, uint32
   if (packet->getPathHashCount() == 0 && !isShare(packet)) {
     AdvertDataParser parser(app_data, app_data_len);
     if (parser.isValid() && parser.getType() == ADV_TYPE_REPEATER) { // just keep neigbouring Repeaters
-      putNeighbour(id, timestamp, packet->getSNR(), parser.hasName() ? parser.getName() : NULL);
+      putNeighbour(id, timestamp, packet->getSNR());
     }
   }
 
@@ -1067,10 +1061,6 @@ MyMesh::MyMesh(mesh::MainBoard &board, mesh::Radio &radio, mesh::MillisecondCloc
   calc_key_len = 0;
   memset(&calc_chan, 0, sizeof(calc_chan));
   calc_replies = 0;
-  relay_key_set = relay_on = false;   // relay channel: off after every boot too
-  relay_key_len = 0;
-  memset(&relay_chan, 0, sizeof(relay_chan));
-  relay_replies = 0;
   rem_awake = false;
   rem_back_at = 0;
   bot_q_n = 0;
@@ -1090,7 +1080,7 @@ MyMesh::MyMesh(mesh::MainBoard &board, mesh::Radio &radio, mesh::MillisecondCloc
   relay_phase = 0;
   relay_all = relay_unsent = relay_conflict = relay_foreign_get = false;
   relay_foreign_get_at = 0;
-  relay_ch = BOT_CH_RELAY;
+  relay_ch = BOT_CH_BOT;
   relay_line[0] = relay_target[0] = 0;
   relay_deadline = 0;
   relay_count = relay_over = 0;
@@ -1249,7 +1239,6 @@ void MyMesh::begin(FILESYSTEM *fs) {
   loadBotKey();       // trail bot key saved by 'botchan set' (the bot itself stays off until 'botchan on')
   loadTestKeys();     // test channel keys saved by 'testchan set' (they stay off until 'testchan on')
   loadCalcKey();      // calculator channel key saved by 'calcchan set' (it stays off until 'calcchan on')
-  loadRelayKey();     // relay channel key saved by 'relaychan set' (it stays off until 'relaychan on')
   pollLoadKeys();     // the selected poll repeaters (keys and passwords) saved by 'add' / 'remove'
   wifiSaveLoad(false);   // WiFi name, password and on / off saved by '!wifi'
   wifi_on = false;       // ... but WiFi starts off after every boot (!setup)
@@ -2445,8 +2434,6 @@ void MyMesh::formatStatus(char* reply) {
   sl = (int)strlen(reply);
   if (calc_key_set && sl < CLI_REPLY_MAX - 10) strcat(reply, calc_on ? ", calc on" : ", calc off");   // calculator channel: shown only when its key is set
   sl = (int)strlen(reply);
-  if (relay_key_set && sl < CLI_REPLY_MAX - 12) strcat(reply, relay_on ? ", relaych on" : ", relaych off");   // relay channel: shown only when its key is set
-  sl = (int)strlen(reply);
   if ((bot_key_set || tcount > 0) && sl < CLI_REPLY_MAX - 12) {   // trail bot relay: how many commands are on the relay list
     char rb[16];
     snprintf(rb, sizeof(rb), ", relay %d", (int)relay_n);
@@ -2495,8 +2482,7 @@ bool MyMesh::botSameAsCommandChannel(const mesh::GroupChannel& ch) const {
 const char* MyMesh::botKeyConflict(const mesh::GroupChannel& ch, uint8_t which, int skip_slot) const {
   const bool is_test = which == BOT_CH_TEST;
   const bool is_calc = which == BOT_CH_CALC;
-  const bool is_relay = which == BOT_CH_RELAY;
-  const char* who = is_test ? "test" : (is_calc ? "calc" : (is_relay ? "relay" : "bot"));
+  const char* who = is_test ? "test" : (is_calc ? "calc" : "bot");
   static char msg[64];
   if (memcmp(ch.secret, public_chan.secret, sizeof(ch.secret)) == 0) return "Err - not the Public key";
   if (botSameAsCommandChannel(ch)) {
@@ -2526,10 +2512,6 @@ const char* MyMesh::botKeyConflict(const mesh::GroupChannel& ch, uint8_t which, 
   }
   if (!is_calc && calc_key_set && (memcmp(ch.secret, calc_chan.secret, sizeof(ch.secret)) == 0 || ch.hash[0] == calc_chan.hash[0])) {
     snprintf(msg, sizeof(msg), "Err - %s key (or its hash) matches the calc channel", who);
-    return msg;
-  }
-  if (!is_relay && relay_key_set && (memcmp(ch.secret, relay_chan.secret, sizeof(ch.secret)) == 0 || ch.hash[0] == relay_chan.hash[0])) {
-    snprintf(msg, sizeof(msg), "Err - %s key (or its hash) matches the relay channel", who);
     return msg;
   }
   return NULL;
@@ -2686,50 +2668,6 @@ void MyMesh::loadCalcKey() {
   }
 }
 
-// /relay_key: 1 byte key length + 32 bytes key (same layout as /bot_key)
-void MyMesh::saveRelayKey() {
-  if (_fs == NULL || !relay_key_set) return;
-#if defined(NRF52_PLATFORM) || defined(STM32_PLATFORM)
-  _fs->remove(RELAY_KEY_FILE);
-  File f = _fs->open(RELAY_KEY_FILE, FILE_O_WRITE);
-#elif defined(RP2040_PLATFORM)
-  File f = _fs->open(RELAY_KEY_FILE, "w");
-#else
-  File f = _fs->open(RELAY_KEY_FILE, "w", true);
-#endif
-  if (f) {
-    uint8_t buf[33];
-    buf[0] = relay_key_len;
-    memcpy(&buf[1], relay_chan.secret, 32);
-    f.write(buf, sizeof(buf));
-    f.close();
-  }
-}
-
-void MyMesh::loadRelayKey() {
-  if (_fs == NULL || !_fs->exists(RELAY_KEY_FILE)) return;
-#if defined(RP2040_PLATFORM)
-  File f = _fs->open(RELAY_KEY_FILE, "r");
-#else
-  File f = _fs->open(RELAY_KEY_FILE);
-#endif
-  if (f) {
-    uint8_t buf[33];
-    int n = f.read(buf, sizeof(buf));
-    f.close();
-    if (n == 33 && (buf[0] == 16 || buf[0] == 32)) {
-      mesh::GroupChannel tmp;
-      memset(&tmp, 0, sizeof(tmp));
-      memcpy(tmp.secret, &buf[1], 32);
-      mesh::Utils::sha256(tmp.hash, sizeof(tmp.hash), tmp.secret, buf[0]);
-      if (botKeyConflict(tmp, BOT_CH_RELAY, -1) != NULL) return;   // never share the command channel / Public / the bot, test or calc channel
-      relay_chan = tmp;
-      relay_key_len = buf[0];
-      relay_key_set = true;
-    }
-  }
-}
-
 // ---- reply queue: up to BOT_ANS_MAX answers (each up to BOT_Q_MAX messages) shared by the bot channel and the #test channel ----
 
 void MyMesh::botQueueClear() {
@@ -2846,36 +2784,17 @@ void MyMesh::botSelfReadings(HikeSelf* s) {
   s->neighbours = -1;
 #if MAX_NEIGHBOURS
   {
-    int n = 0, best = -1, worst = -1, newest = -1;
+    int n = 0, best = -1;
     for (int i = 0; i < MAX_NEIGHBOURS; i++) {
       if (neighbours[i].heard_timestamp == 0) continue;
       n++;
       if (best < 0 || neighbours[i].snr > neighbours[best].snr) best = i;
-      if (worst < 0 || neighbours[i].snr < neighbours[worst].snr) worst = i;
-      if (newest < 0 || neighbours[i].heard_timestamp > neighbours[newest].heard_timestamp) newest = i;
     }
     s->neighbours = n;
-    // how a neighbour is called: its advert name, or "the repeater 2F1E" (the start of its key) when no name is known
-    auto label = [&](int i, char* o, size_t osz) {
-      if (neighbours[i].name[0]) snprintf(o, osz, "%s", neighbours[i].name);
-      else snprintf(o, osz, "the repeater %02X%02X", neighbours[i].id.pub_key[0], neighbours[i].id.pub_key[1]);
-    };
     if (best >= 0) {
       float snr = (float)neighbours[best].snr / 4.0f;   // stored multiplied by 4
       s->has_best = true;
       s->best_snr10 = (int)(snr * 10.0f + (snr >= 0 ? 0.5f : -0.5f));
-      label(best, s->best_name, sizeof(s->best_name));
-    }
-    if (worst >= 0 && worst != best && n > 1) {
-      float snr = (float)neighbours[worst].snr / 4.0f;
-      s->has_quiet = true;
-      s->quiet_snr10 = (int)(snr * 10.0f + (snr >= 0 ? 0.5f : -0.5f));
-      label(worst, s->quiet_name, sizeof(s->quiet_name));
-    }
-    if (newest >= 0) {
-      label(newest, s->last_name, sizeof(s->last_name));
-      uint32_t now_t = getRTCClock()->getCurrentTime();
-      s->last_age_s = now_t > neighbours[newest].heard_timestamp ? now_t - neighbours[newest].heard_timestamp : 0;
     }
   }
 #endif
@@ -2934,21 +2853,7 @@ void MyMesh::handleBotMessage(const char* text, int hops, float snr, int rssi, u
     if (d[0] >= '1' && d[0] <= '5' && (d[1] == 0 || d[1] == ' ') && wikiPick(who, ch, d[0] - '0')) return;
   }
   }
-  if (ch == BOT_CH_RELAY) {   // the relay channel: relay commands ("!ver all": posted on the command channel, answered later) and "!help" only
-    const char* rq = body + 1;
-    while (*rq == ' ') rq++;
-    char hw[10];
-    int hl = 0;
-    while (rq[hl] && rq[hl] != ' ' && rq[hl] != '?' && hl < 9) { hw[hl] = (char)lowerc((unsigned char)rq[hl]); hl++; }
-    hw[hl] = 0;
-    bool only_word = rq[hl] == 0 || rq[hl] == '?' || rq[hl] == ' ';
-    if (only_word && (strcmp(hw, "help") == 0 || strcmp(hw, "relay") == 0 || strcmp(hw, "commands") == 0)) {
-      relayHelp(who, ch);
-      return;
-    }
-    relayRequest(rq, who, ch);
-    return;   // nothing else is read here
-  }
+  if (ch != BOT_CH_CALC && relayRequest(body + 1, who, ch)) return;                      // a relay command ("!ver all"): posted on the command channel, answered later
   HikeCtx hc;
   memset(&hc, 0, sizeof(hc));
   hc.sender = text;                                                 // the sender's name is the text before the ": "
@@ -2965,10 +2870,18 @@ void MyMesh::handleBotMessage(const char* text, int hops, float snr, int rssi, u
 #if defined(ESP32) && defined(WIKI_ENABLED)
   hc.wiki_ok = ch == BOT_CH_BOT && wifi_on && !sleeping && !wk.on && wikinetConnected() && millisHasNowPassed(wk_next_ms);
 #endif
+  HikeRelayCmd rc[BOT_RELAY_CMD_MAX];                               // the relay commands switched on right now, for "what can you do?"
   if (ch == BOT_CH_BOT) {
     botSelfReadings(&hc.self);                                      // only the bot channel chats; the test and calc channels never need these
-    hc.relay = NULL;                                                // relay commands work on the relay channel only, so the bot channel never lists them
-    hc.relay_n = 0;
+    int rn = 0;
+    for (int i = 0; i < relay_n && i < BOT_RELAY_CMD_MAX; i++) {
+      rc[rn].word = relay_cmds[i].word;
+      rc[rn].has_arg = relay_cmds[i].has_arg;
+      rc[rn].targets = relay_cmds[i].targets;
+      rn++;
+    }
+    hc.relay = rn > 0 ? rc : NULL;
+    hc.relay_n = rn;
   }
   // the reply is written straight after the messages already waiting; there is always room for BOT_Q_MAX more while
   // fewer than BOT_ANS_MAX answers wait (an answer is never longer than BOT_Q_MAX messages)
@@ -2987,12 +2900,11 @@ void MyMesh::handleBotMessage(const char* text, int hops, float snr, int rssi, u
 // postChannel() does but with that channel's key and the bot length limit
 bool MyMesh::postBotMessage(const char* text, uint8_t ch) {
   const bool is_calc = ch == BOT_CH_CALC;
-  const bool is_relay = ch == BOT_CH_RELAY;
-  const bool is_test = ch != BOT_CH_BOT && !is_calc && !is_relay;
+  const bool is_test = ch != BOT_CH_BOT && !is_calc;
   int slot = (int)ch - BOT_CH_TEST;
   if (is_test && (slot < 0 || slot >= TEST_CH_MAX)) return false;
-  if (!(is_relay ? relay_key_set : (is_calc ? calc_key_set : (is_test ? test_slot_set[slot] : bot_key_set)))) return false;
-  const mesh::GroupChannel& kc = is_relay ? relay_chan : (is_calc ? calc_chan : (is_test ? test_chans[slot] : bot_chan));
+  if (!(is_calc ? calc_key_set : (is_test ? test_slot_set[slot] : bot_key_set))) return false;
+  const mesh::GroupChannel& kc = is_calc ? calc_chan : (is_test ? test_chans[slot] : bot_chan);
   uint8_t temp[5 + BOT_MSG_MAX + 40];
   uint32_t ts = getRTCClock()->getCurrentTime();
   memcpy(temp, &ts, 4);
@@ -3012,8 +2924,7 @@ bool MyMesh::postBotMessage(const char* text, uint8_t ch) {
 void MyMesh::botService() {   // post the queued bot messages, one at a time, only while the radio is awake
   if (bot_q_n == 0) return;
   uint8_t ch = bot_ans_ch[0];
-  bool key_ok = ch == BOT_CH_RELAY ? relay_key_set
-                : ch == BOT_CH_CALC ? calc_key_set
+  bool key_ok = ch == BOT_CH_CALC ? calc_key_set
                 : (ch == BOT_CH_BOT ? bot_key_set
                    : ((int)ch - BOT_CH_TEST < TEST_CH_MAX && test_slot_set[(int)ch - BOT_CH_TEST]));
   if (!key_ok) {   // (a 'say' may be queued while the channel is off; 'off', 'clear' and sleep empty the queue themselves)
@@ -3038,7 +2949,7 @@ void MyMesh::botService() {   // post the queued bot messages, one at a time, on
   }
 }
 
-// ---------------------- command relay ('relaychan relay') ----------------------
+// ---------------------- command relay ('botchan relay') ----------------------
 // RELAY-BEGIN
 // The commands the repeaters accept over the command channel (what handleChannelCommand runs). `buf` is the command without
 // its target, `to_all` = it was addressed to 'all'. The relay uses this too, so a command can only be put on the relay list
@@ -3068,10 +2979,9 @@ bool MyMesh::chanCommandAllowed(const char* buf, bool to_all) const {
                  || strcmp(buf, "neighbours") == 0 || strcmp(buf, "neighbours summary") == 0
                  || strncmp(buf, "neighbors alert", 15) == 0 || strncmp(buf, "neighbours alert", 16) == 0   // item 53
                  || strncmp(buf, "blockname ", 10) == 0   // blockname add / remove / list / clear
-                 || strcmp(buf, "botchan") == 0 || strncmp(buf, "botchan ", 8) == 0   // trail bot: get / set / clear / on / off / say
+                 || strcmp(buf, "botchan") == 0 || strncmp(buf, "botchan ", 8) == 0   // trail bot: get / set / clear / on / off / say / relay
                  || strcmp(buf, "testchan") == 0 || strncmp(buf, "testchan ", 9) == 0   // #test channel: get / set / clear / on / off / say
                  || strcmp(buf, "calcchan") == 0 || strncmp(buf, "calcchan ", 9) == 0   // calculator channel: get / set / clear / on / off / say
-                 || strcmp(buf, "relaychan") == 0 || strncmp(buf, "relaychan ", 10) == 0   // relay channel: get / set / clear / on / off / say / relay ...
                  || strcmp(buf, "chanallow") == 0 || strncmp(buf, "chanallow ", 10) == 0   // chanallow on / off / set / clear
                  || strcmp(buf, "filterchan get") == 0 || strncmp(buf, "filterchan set ", 15) == 0   // (never 'filterchan get <slot>': it shows a key)
                  || strncmp(buf, "filterchan clear", 16) == 0
@@ -3091,7 +3001,7 @@ static bool relayTextChar(char c) {   // arguments and target names: letters, di
 // repeater transmit. ('neighbors' with an argument could become 'neighbors list'; a 'get' of a key or password is refused
 // by chanCommandAllowed.)
 static bool relayDenied(const char* w, bool has_arg) {
-  static const char* const deny[] = {"reboot", "set", "sleep", "advert", "discover", "discover.neighbors", "botchan", "testchan", "calcchan", "relaychan",
+  static const char* const deny[] = {"reboot", "set", "sleep", "advert", "discover", "discover.neighbors", "botchan", "testchan", "calcchan",
                                      "blockhop", "blockname", "chanallow", "filterchan"};
   for (size_t i = 0; i < sizeof(deny) / sizeof(deny[0]); i++) {
     if (strcmp(w, deny[i]) == 0) return true;
@@ -3418,8 +3328,7 @@ void MyMesh::relayService() {
     relay_phase = 2;
     relay_deadline = futureMillis(60000);
   }
-  bool ch_ok = relay_ch == BOT_CH_RELAY ? (relay_key_set && relay_on)
-                                        : relay_ch == BOT_CH_BOT ? (bot_key_set && bot_on)
+  bool ch_ok = relay_ch == BOT_CH_BOT ? (bot_key_set && bot_on)
                                       : (test_on && (int)relay_ch - BOT_CH_TEST < TEST_CH_MAX && test_slot_set[(int)relay_ch - BOT_CH_TEST]);
   if (!ch_ok) {   // the channel was switched off while we waited
     relay_active = false;
@@ -3532,16 +3441,15 @@ void MyMesh::relayDeliver() {
     }
   }
   botCommit(relay_ch, 0, n, false);
-  relay_replies++;
 }
 
-// 'relaychan relay': [list] | add <command> [arg] <all|named|both> | remove <command> | clear
+// 'botchan relay': [list] | add <command> [arg] <all|named|both> | remove <command> | clear
 //   add ver both          the command takes no argument; "!ver all" and "!ver Tuna" both work
 //   add snr arg all       the command takes exactly one argument; "!snr 2F1E all"
 void MyMesh::relayCommand(const char* sub, char* reply) {
   if (*sub == 0 || strcmp(sub, "list") == 0) {
     if (relay_n == 0) {
-      strcpy(reply, "relay: no commands (relaychan relay add <cmd> [arg] <all|named|both>)");
+      strcpy(reply, "relay: no commands (botchan relay add <cmd> [arg] <all|named|both>)");
       return;
     }
     int w = snprintf(reply, 24, "relay %d:", (int)relay_n);
@@ -3606,7 +3514,7 @@ void MyMesh::relayCommand(const char* sub, char* reply) {
     const char* mode = nt >= 2 && nt <= 3 ? tok[nt - 1] : "";
     uint8_t targets = strcmp(mode, "all") == 0 ? 1 : (strcmp(mode, "named") == 0 ? 2 : (strcmp(mode, "both") == 0 ? 3 : 0));
     if (nt < 2 || nt > 3 || targets == 0 || (has_arg && strcmp(tok[1], "arg") != 0)) {
-      strcpy(reply, "Err - relaychan relay add <command> [arg] <all|named|both>");
+      strcpy(reply, "Err - botchan relay add <command> [arg] <all|named|both>");
       return;
     }
     const char* word = tok[0];
@@ -3645,7 +3553,7 @@ void MyMesh::relayCommand(const char* sub, char* reply) {
     snprintf(reply, 80, "OK - relay %s%s %s", word, has_arg ? " +arg" : "", mode);
     return;
   }
-  strcpy(reply, "Err - relaychan relay [list]|add <cmd> [arg] <all|named|both>|remove <cmd>|clear");
+  strcpy(reply, "Err - botchan relay [list]|add <cmd> [arg] <all|named|both>|remove <cmd>|clear");
 }
 // RELAY-END
 
@@ -3731,7 +3639,7 @@ bool MyMesh::pollInitSeen() {
 
 bool MyMesh::pollInitReps() {
   if (poll_reps != NULL) return true;
-  poll_reps = (PollRep*)psBuf(sizeof(PollRep) * POLL_MAX_REPS);   // PSRAM (internal RAM if there is none)
+  poll_reps = new (std::nothrow) PollRep[POLL_MAX_REPS];
   if (poll_reps == NULL) return false;
   memset(poll_reps, 0, sizeof(PollRep) * POLL_MAX_REPS);
   poll_cur = -1;
@@ -4757,9 +4665,6 @@ int MyMesh::searchChannelsByHash(const uint8_t* hash, mesh::GroupChannel channel
   }
   if (calc_key_set && calc_on && n < max_matches && calc_chan.hash[0] == hash[0]) {   // the calculator channel (read for "!" requests only)
     channels[n++] = calc_chan;
-  }
-  if (relay_key_set && relay_on && n < max_matches && relay_chan.hash[0] == hash[0]) {   // the relay channel (read for relay requests only)
-    channels[n++] = relay_chan;
   }
   if (blockNameCount() == 0) return n;   // empty blockname list: Public / filter channels are not decrypted at all
   if (n < max_matches && public_chan.hash[0] == hash[0]) {
@@ -6544,12 +6449,6 @@ void MyMesh::onGroupDataRecv(mesh::Packet* packet, uint8_t type, const mesh::Gro
     }
     return;
   }
-  if (!is_command_channel && relay_key_set && memcmp(channel.secret, relay_chan.secret, sizeof(channel.secret)) == 0) {
-    if (relay_on) {   // the relay channel: relay requests only, NEVER commands typed here
-      handleBotMessage((const char*)&data[5], (int)packet->getPathHashCount(), packet->getSNR(), (int)radio_driver.getLastRSSI(), BOT_CH_RELAY);
-    }
-    return;
-  }
   if (!is_command_channel) {   // Public or a filter channel: only check the sender name, NEVER run commands
     blockNameCheckText((const char*)&data[5]);
     return;
@@ -6718,8 +6617,12 @@ void MyMesh::botChanCommand(const char* sub, char* reply) {
         snprintf(reply, 100, "OK - bot key set and saved (hash %02X), bot is %s", bot_chan.hash[0], bot_on ? "on" : "off");
       }
     }
+  } else if (strcmp(sub, "relay") == 0 || memcmp(sub, "relay ", 6) == 0) {   // command relay: which '!' commands go to the command channel
+    const char* rs = sub + 5;
+    while (*rs == ' ') rs++;
+    relayCommand(rs, reply);
   } else {
-    strcpy(reply, "Err - botchan [get]|set <key or #name>|clear|on|off|say <text> (relay commands: relaychan relay ...)");
+    strcpy(reply, "Err - botchan [get]|set <key or #name>|clear|on|off|say <text>|relay ...");
   }
 }
 
@@ -6805,137 +6708,6 @@ void MyMesh::calcChanCommand(const char* sub, char* reply) {
   } else {
     strcpy(reply, "Err - calcchan [get]|set <key or #name>|clear|on|off|say <text>");
   }
-}
-
-// 'relaychan': [get] | set <key or #name> | clear | on | off | say <text> | relay [list]|add|remove|clear. The relay channel is the only
-// place relay commands ("!ver all") are accepted: they are posted on the command channel and the replies come back here. Off after every
-// boot, never runs commands typed on it, and its relay list is empty after every boot (add it again, or "!setup last").
-void MyMesh::relayChanCommand(const char* sub, char* reply) {
-  bool is_get = strcmp(sub, "get") == 0;
-  if (*sub == 0 || is_get) {
-    if (!relay_key_set) {
-      strcpy(reply, "relaychan key not set");
-    } else if (is_get) {   // shows the key (over the command channel too: only command channel members can read it)
-      char b64[48];
-      b64Encode(relay_chan.secret, relay_key_len, b64);
-      snprintf(reply, 120, "relaychan %s, hash %02X, replies %lu, %d commands, key: %s", relay_on ? "on" : "off", relay_chan.hash[0],
-               (unsigned long)relay_replies, relay_n, b64);
-    } else {
-      snprintf(reply, 100, "relaychan %s, hash %02X, replies %lu, %d commands", relay_on ? "on" : "off", relay_chan.hash[0],
-               (unsigned long)relay_replies, relay_n);
-    }
-  } else if (strcmp(sub, "on") == 0) {
-    if (!relay_key_set) {
-      strcpy(reply, "Err - relaychan key not set (relaychan set <key or #name>)");
-    } else {
-      relay_on = true;
-      strcpy(reply, relay_n == 0 ? "OK - relaychan on (no relay commands yet: relaychan relay add ...)" : "OK - relaychan on");
-    }
-  } else if (strcmp(sub, "off") == 0) {
-    relay_on = false;
-    botQueueDropChannel(BOT_CH_RELAY, BOT_CH_RELAY);   // the relay channel's waiting replies go; the other channels' stay
-    strcpy(reply, "OK - relaychan off");
-  } else if (strcmp(sub, "say") == 0 || memcmp(sub, "say ", 4) == 0) {   // post a text to the relay channel
-    const char* txt = sub + 3;
-    while (*txt == ' ') txt++;
-    int prefix = (int)strlen(_prefs.node_name) + 2;   // the channel shows "<node name>: <text>"
-    if (prefix > 39) prefix = 39;
-    int maxlen = BOT_MSG_MAX - prefix;
-    if (!relay_key_set) {
-      strcpy(reply, "Err - relaychan key not set (relaychan set <key or #name>)");
-    } else if (*txt == 0) {
-      strcpy(reply, "Err - relaychan say <text>");
-    } else if (bot_ans_n >= BOT_ANS_MAX) {
-      strcpy(reply, "Err - bot busy, try again in a moment");
-    } else {
-      int tl = (int)strlen(txt);
-      if (tl > maxlen) {
-        tl = maxlen;
-        while (tl > 0 && (((unsigned char)txt[tl]) & 0xC0) == 0x80) tl--;   // never cut an accented letter / emoji in half
-      }
-      memcpy(bot_q[bot_q_n], txt, tl);
-      bot_q[bot_q_n][tl] = 0;
-      botCommit(BOT_CH_RELAY, 0, 1, from_channel);
-      strcpy(reply, tl < (int)strlen(txt) ? "OK - relaychan say queued (cut to fit)" : "OK - relaychan say queued");
-    }
-  } else if (strcmp(sub, "clear") == 0) {
-    relay_key_set = false;
-    relay_on = false;
-    relay_key_len = 0;
-    memset(&relay_chan, 0, sizeof(relay_chan));
-    botQueueDropChannel(BOT_CH_RELAY, BOT_CH_RELAY);
-    if (_fs) _fs->remove(RELAY_KEY_FILE);
-    strcpy(reply, "OK - relaychan key cleared");
-  } else if (memcmp(sub, "set ", 4) == 0) {
-    const char* key = sub + 4;
-    while (*key == ' ') key++;
-    uint8_t tmpk[32];
-    int len = parseBotKey(key, tmpk);
-    if (len < 0) {
-      strcpy(reply, "Err - key must be #name, or base64 / hex, 16 or 32 bytes");
-    } else {
-      mesh::GroupChannel tc;
-      memset(&tc, 0, sizeof(tc));
-      memcpy(tc.secret, tmpk, len);
-      mesh::Utils::sha256(tc.hash, sizeof(tc.hash), tc.secret, len);
-      const char* err = botKeyConflict(tc, BOT_CH_RELAY, -1);
-      if (err != NULL) {
-        strcpy(reply, err);
-      } else {
-        relay_chan = tc;
-        relay_key_len = (uint8_t)len;
-        relay_key_set = true;
-        saveRelayKey();
-        snprintf(reply, 100, "OK - relay key set and saved (hash %02X), relaychan is %s", relay_chan.hash[0], relay_on ? "on" : "off");
-      }
-    }
-  } else if (strcmp(sub, "relay") == 0 || memcmp(sub, "relay ", 6) == 0) {   // which '!' commands are relayed: list / add / remove / clear
-    const char* rs = sub + 5;
-    while (*rs == ' ') rs++;
-    relayCommand(rs, reply);
-  } else {
-    strcpy(reply, "Err - relaychan [get]|set <key or #name>|clear|on|off|say <text>|relay ...");
-  }
-}
-
-// "!help" or "!relay" on the relay channel: the relay commands that work right now, as patterns ("!ver all", "!ver <name>"). Never a
-// real repeater's name. Several messages when needed.
-void MyMesh::relayHelp(uint16_t who, uint8_t ch) {
-  int prefix = (int)strlen(_prefs.node_name) + 2;
-  if (prefix > 39) prefix = 39;
-  int budget = BOT_MSG_MAX - prefix;
-  int n = 0;
-  if (relay_n == 0) {
-    snprintf(bot_q[bot_q_n], BOT_MSG_MAX + 1, "No relay commands are set up right now.");
-    n = 1;
-  } else {
-    char cur[BOT_MSG_MAX + 1];
-    snprintf(cur, sizeof(cur), "Relay commands: ");
-    bool first = true;
-    for (int i = 0; i < relay_n && n < BOT_Q_MAX; i++) {
-      for (int t = 0; t < 2 && n < BOT_Q_MAX; t++) {
-        if (!(relay_cmds[i].targets & (t == 0 ? 1 : 2))) continue;
-        char item[BOT_RELAY_WORD_MAX + 24];
-        snprintf(item, sizeof(item), "!%s%s %s", relay_cmds[i].word, relay_cmds[i].has_arg ? " <value>" : "", t == 0 ? "all" : "<name>");
-        int need = (int)strlen(cur) + (first ? 0 : 2) + (int)strlen(item);
-        if (need > budget && !first) {   // this message is full: queue it and start the next
-          snprintf(bot_q[bot_q_n + n], BOT_MSG_MAX + 1, "%s", cur);
-          n++;
-          cur[0] = 0;
-          first = true;
-          if (n >= BOT_Q_MAX) break;
-        }
-        if (!first) strcat(cur, ", ");
-        strncat(cur, item, sizeof(cur) - strlen(cur) - 1);
-        first = false;
-      }
-    }
-    if (n < BOT_Q_MAX && cur[0] && !first) {
-      snprintf(bot_q[bot_q_n + n], BOT_MSG_MAX + 1, "%s", cur);
-      n++;
-    }
-  }
-  if (n > 0) botCommit(ch, who, n, true);
 }
 
 // 'testchan': up to TEST_CH_MAX test channels (slots 1 to 3), one on/off switch for all of them. A test channel answers only
@@ -7561,8 +7333,8 @@ bool MyMesh::handleSleepCommandsInner(uint32_t sender_timestamp, char* command, 
       while (*key == ' ') key++;
       uint8_t ctmp[32];
       int clen = parseChanKey(key, ctmp);
-      bool is_bot_key = false, is_test_key = false, is_calc_key = false, is_relay_key = false;   // the command channel must differ from the trail bot, test and calculator channels
-      if (clen > 0 && (bot_key_set || testCount() > 0 || calc_key_set || relay_key_set)) {
+      bool is_bot_key = false, is_test_key = false, is_calc_key = false;   // the command channel must differ from the trail bot, test and calculator channels
+      if (clen > 0 && (bot_key_set || testCount() > 0 || calc_key_set)) {
         mesh::GroupChannel cc;
         memset(&cc, 0, sizeof(cc));
         memcpy(cc.secret, ctmp, clen);
@@ -7573,7 +7345,6 @@ bool MyMesh::handleSleepCommandsInner(uint32_t sender_timestamp, char* command, 
             is_test_key = true;
         }
         is_calc_key = calc_key_set && (memcmp(cc.secret, calc_chan.secret, sizeof(cc.secret)) == 0 || cc.hash[0] == calc_chan.hash[0]);
-        is_relay_key = relay_key_set && (memcmp(cc.secret, relay_chan.secret, sizeof(cc.secret)) == 0 || cc.hash[0] == relay_chan.hash[0]);
       }
       if (is_bot_key) {
         strcpy(reply, "Err - that key (or its hash) is the trail bot channel");
@@ -7581,8 +7352,6 @@ bool MyMesh::handleSleepCommandsInner(uint32_t sender_timestamp, char* command, 
         strcpy(reply, "Err - that key (or its hash) is a test channel");
       } else if (is_calc_key) {
         strcpy(reply, "Err - that key (or its hash) is the calculator channel");
-      } else if (is_relay_key) {
-        strcpy(reply, "Err - that key (or its hash) is the relay channel");
       } else if (setChannelKey(key)) {
         saveChannelKey();
         strcpy(reply, "OK - channel key set and saved");
@@ -7944,12 +7713,6 @@ bool MyMesh::handleSleepCommandsInner(uint32_t sender_timestamp, char* command, 
     const char* sub = command + 8;
     while (*sub == ' ') sub++;
     calcChanCommand(sub, reply);
-    return true;
-  }
-  if (memcmp(command, "relaychan", 9) == 0 && (command[9] == 0 || command[9] == ' ')) {   // relay channel: get / set / clear / on / off / say / relay ...
-    const char* sub = command + 9;
-    while (*sub == ' ') sub++;
-    relayChanCommand(sub, reply);
     return true;
   }
 
@@ -8474,7 +8237,7 @@ static uint32_t suHashState(const SetupState& s) {
 void MyMesh::suCapture(SetupState& s) {
   memset(&s, 0, sizeof(s));
   s.magic = SU_STATE_MAGIC;
-  s.flags = (bot_on ? SUF_BOT : 0) | (test_on ? SUF_TEST : 0) | (calc_on ? SUF_CALC : 0) | (relay_on ? SUF_RELAYCH : 0) | (wifi_on ? SUF_WIFI : 0) |
+  s.flags = (bot_on ? SUF_BOT : 0) | (test_on ? SUF_TEST : 0) | (calc_on ? SUF_CALC : 0) | (wifi_on ? SUF_WIFI : 0) |
             (poll_auto ? SUF_POLL : 0) | (chanallow_on ? SUF_CHANALLOW : 0) | (blockhop_auto_enabled ? SUF_HOPAUTO : 0) |
             (sleep_auto_enabled ? SUF_SLEEPAUTO : 0) | (neighbor_alert_enabled ? SUF_ALERTS : 0);
   if (chanallow_extra_set) { s.allow_set = 1; s.allow_hash = chanallow_extra_hash; }
@@ -8561,7 +8324,6 @@ int MyMesh::suSaved(int item, int slot) {
     case SUI_BOT: return bot_key_set;
     case SUI_TEST: return slot >= 1 && slot <= TEST_CH_MAX && test_slot_set[slot - 1];
     case SUI_CALC: return calc_key_set;
-    case SUI_RELAYCH: return relay_key_set;
     case SUI_WIFI: return wifi_ssid[0] != 0;
     case SUI_BEACON: return slot == 1 ? beacon_msg[0] != 0 : beacon_chan_set;
     case SUI_RELAY: return relay_n;
@@ -8591,7 +8353,7 @@ void MyMesh::suSwitch(int item, bool on) {
 
 void MyMesh::suShow() {
   const struct { const char* n; bool on; } t[] = {
-    {"HikeBot", bot_on}, {"test", test_on}, {"calc", calc_on}, {"relaych", relay_on}, {"WiFi", wifi_on}, {"poll", poll_auto}, {"beacon", beacon_on},
+    {"HikeBot", bot_on}, {"test", test_on}, {"calc", calc_on}, {"WiFi", wifi_on}, {"poll", poll_auto}, {"beacon", beacon_on},
     {"allow", chanallow_on}, {"hop-auto", blockhop_auto_enabled}, {"sleep", sleep_auto_enabled}, {"alerts", neighbor_alert_enabled} };
   char on[SU_MSG_MAX + 1] = "On:", off[SU_MSG_MAX + 1] = "Off:";
   for (size_t i = 0; i < sizeof(t) / sizeof(t[0]); i++) {
@@ -8618,7 +8380,6 @@ void MyMesh::suRestore() {
   if ((s.flags & SUF_BOT) && bot_key_set) bot_on = true;
   if ((s.flags & SUF_TEST) && testCount() > 0) test_on = true;
   if ((s.flags & SUF_CALC) && calc_key_set) calc_on = true;
-  if ((s.flags & SUF_RELAYCH) && relay_key_set) relay_on = true;
   if ((s.flags & SUF_WIFI) && wifi_ssid[0]) { wifi_on = true; wifiSaveLoad(true); }
   if (s.flags & SUF_POLL) poll_auto = true;
   if (s.flags & SUF_HOPAUTO) blockhop_auto_enabled = true;
