@@ -5,23 +5,26 @@
  *
  * What it does, in order:
  *   1. cleans the message (lowercase, no punctuation, contractions expanded, a few slang words fixed)
- *   2. finds the matching rule with the highest priority (chatrules.h)
+ *   2. first looks at short replies to what the bot just said ("yes", "lol", "why", "good": CHAT_CTX in chatrules.h), then
+ *      scores every rule: priority first, then how specific the matched phrase is and how many of its keys matched
  *   3. cuts out what the person said after the keyword, swaps I/you, my/your, am/are
  *   4. picks the next reply template of that rule (so it does not repeat), and fills in the blanks
- *   5. remembers one line per person (50 people) to bring up later, and notices repeated messages
+ *   5. remembers one line per person (50 people) to bring up later, notices repeated messages, and remembers what kind of
+ *      thing it said last (a question, a tip, a joke ...) in the shared person record (BotContext.h, in PSRAM)
  *
  * Jokes: "tell me a joke" always gets one (about the topic if the message has one). Ordinary chat on a topic that has jokes
  * (hills, creeks, rain, food ...) gets one now and then, 1 time in 10, in g_chat_joke for the caller to send after the reply.
  * Never after safety, emergency, toilet, joke or goodbye replies.
  * Safety rules (emergencies, being lost, snakes, low water ...) have the top priorities, so they win over chat.
  * A reply never starts with '!' or '*', so another bot repeater on the channel can not mistake it for a request.
- * About 700 bytes of RAM; the rules live in flash.
+ * Almost no RAM of its own: per-person memory is the shared CtxPerson record; the rules live in flash.
  */
 
 #include <stdio.h>
 #include <stdint.h>
 #include <string.h>
 #include "chatrules.h"
+#include "BotContext.h"
 
 #ifndef BOT_MSG_MAX
   #define BOT_MSG_MAX 134      // total message length including "<node name>: "
@@ -30,23 +33,18 @@
 #define CHAT_TEXT_MAX  168     // longest cleaned message kept (characters)
 #define CHAT_CAP_MAX   44      // longest piece of the person's words that is repeated back
 #define CHAT_NAME_MAX  18      // longest sender name used in a reply (bytes)
-#define CHAT_SENDERS   50      // how many people it remembers
 #define CHAT_REPEAT_SECS 300   // "you already said that" only if the same message comes again within 5 minutes
 #define CHAT_REPEAT_TICKS 3    // with no clock: only if at most two other messages came in between
 #define CHAT_WORK_MAX  (CHAT_TEXT_MAX + 16)
 
-struct ChatSender {
-  uint16_t id;                 // hash of the sender's name (0 = free slot)
-  uint16_t last_hash;          // hash of their last message
-  uint16_t age;                // use counter, to recycle the oldest slot
-  uint16_t last_tick;          // g_chat_tick at their last message (the repeat check when the clock is not set)
-  uint32_t last_ts;            // UTC seconds of their last message, 0 = clock was not set
-  char mem[CHAT_CAP_MAX + 12]; // a line they said earlier ("your feet hurt"), or ""
-};
-
-static ChatSender g_chat_senders[CHAT_SENDERS];
 static uint8_t g_chat_cyc[CHAT_RULE_COUNT];   // which reply of each rule is next (255 = not used yet)
-static uint8_t g_chat_fb, g_chat_mem_cyc, g_chat_rep_cyc, g_chat_empty_cyc;
+static uint8_t g_chat_ctx_cyc[CHAT_CTX_COUNT];  // the same for the short-reply table
+static uint8_t g_chat_back_cyc = 255;          // "going back to the ..." replies
+static bool g_chat_avoidq = false;             // the bot's last reply was a question: prefer a reply that is not
+static char g_cf_h[CTX_FACT_LEN + 4], g_cf_l[CTX_FACT_LEN + 4], g_cf_d[CTX_FACT_LEN + 12], g_cf_p[CTX_FACT_LEN + 4];   // #h #l #d #p
+static char g_cf_t[28];                        // #t: a label for the topic they were on
+static CtxPerson* g_chat_last_p = NULL;        // who chatbotReply last answered (so the caller can tell whether it ran this turn)
+static uint8_t g_chat_fb, g_chat_fbq, g_chat_mem_cyc, g_chat_rep_cyc, g_chat_empty_cyc;
 static bool g_chat_ready = false;
 static uint16_t g_chat_tick = 0;
 static uint8_t g_chat_jcyc[CHAT_JOKE_TOPIC_COUNT];   // which joke of each topic is next (255 = not used yet)
@@ -69,6 +67,24 @@ static const ChatSubst CHAT_SUBSTS[] = {
   {"tierd", "tired"}, {"tird", "tired"}, {"exausted", "exhausted"}, {"exhuasted", "exhausted"}, {"knackerd", "knackered"},
   {"excitd", "excited"}, {"exited", "excited"}, {"frustated", "frustrated"}, {"awsome", "awesome"}, {"recomend", "recommend"},
   {"hikeing", "hiking"}, {"moutain", "mountain"}, {"montain", "mountain"}, {"beutiful", "beautiful"}, {"wether", "weather"},
+  // text speak
+  {"idk", "i do not know"}, {"imo", "i think"}, {"tbh", "honestly"}, {"btw", "by the way"}, {"rn", "right now"}, {"ppl", "people"},
+  {"cos", "because"}, {"coz", "because"}, {"bc", "because"}, {"cuz", "because"}, {"k", "ok"}, {"kk", "ok"}, {"ty", "thanks"},
+  {"thnx", "thanks"}, {"thanx", "thanks"}, {"tks", "thanks"}, {"np", "no problem"}, {"nvm", "never mind"}, {"gr8", "great"},
+  {"gud", "good"}, {"wat", "what"}, {"wut", "what"}, {"hiya", "hello"}, {"heya", "hello"}, {"sup", "what is up"},
+  {"wassup", "what is up"}, {"whatsup", "what is up"}, {"thru", "through"}, {"tho", "though"}, {"omg", "oh my god"},
+  {"hbu", "how about you"},
+  {"wbu", "what about you"}, {"gn", "goodnight"}, {"gm", "good morning"}, {"ily", "i love you"},
+  // Australian slang
+  {"arvo", "afternoon"}, {"brekkie", "breakfast"}, {"brekky", "breakfast"}, {"smoko", "break"}, {"servo", "petrol station"},
+  {"sunnies", "sunglasses"}, {"cuppa", "coffee"},
+  {"esky", "cooler"}, {"bushies", "bushwalkers"},
+  // common typos
+  {"definately", "definitely"}, {"definatly", "definitely"}, {"probly", "probably"}, {"tommorow", "tomorrow"},
+  {"tomorow", "tomorrow"}, {"becuase", "because"}, {"becasue", "because"}, {"thankyou", "thank you"}, {"recieve", "receive"},
+  {"wierd", "weird"}, {"freind", "friend"}, {"alot", "a lot"}, {"abit", "a bit"}, {"intresting", "interesting"},
+  {"intersting", "interesting"}, {"hungery", "hungry"}, {"thirsy", "thirsty"}, {"wich", "which"},
+  {"waterfal", "waterfall"}, {"wallabee", "wallaby"}, {"kangeroo", "kangaroo"}, {"cofee", "coffee"}, {"cofffee", "coffee"},
 };
 #define CHAT_SUBST_COUNT ((int)(sizeof(CHAT_SUBSTS) / sizeof(CHAT_SUBSTS[0])))
 
@@ -179,30 +195,64 @@ static void chatReflect(const char* in, char* out, int outsz) {
 // ---------------------------------------------------------------------------------------------------------------
 // matching
 
-// finds the first of the ';' separated keys of a rule that occurs as whole words in 'padded' (" words "). Returns the
-// position just after the matched key (the start of what follows), and the key text in 'matched'. NULL = no match.
-static const char* chatMatchKeys(const char* padded, const char* keys, char* matched, int msz) {
+// does the key (len bytes) occur as whole words in 'padded' (" words ")? Returns the position just after it, or NULL.
+static const char* chatFindKey(const char* padded, const char* k, int len) {
+  char pk[48];
+  if (len <= 0 || len > 44) return NULL;
+  pk[0] = ' ';
+  memcpy(&pk[1], k, len);
+  pk[len + 1] = ' ';
+  pk[len + 2] = 0;
+  const char* f = strstr(padded, pk);
+  return f ? f + len + 2 : NULL;   // after the space that ends the key
+}
+
+// Looks at every ';' separated key of a rule. Returns the position just after the FIRST key that occurs (the start of
+// what follows it) and that key's text in 'matched'; NULL = no key occurs. *hits counts the keys that occur and *maxw is the
+// word count of the longest one, so a rule that matches a whole phrase scores higher than one that matches a single word.
+// A single word also matches its plural or singular ("knee" / "knees").
+static const char* chatMatchRule(const char* padded, const char* keys, char* matched, int msz, int* hits, int* maxw) {
+  const char* first = NULL;
+  *hits = 0;
+  *maxw = 0;
   const char* k = keys;
   while (*k) {
     const char* e = strchr(k, ';');
     int len = e ? (int)(e - k) : (int)strlen(k);
     if (len > 0 && len < 40) {
-      char pk[48];
-      pk[0] = ' ';
-      memcpy(&pk[1], k, len);
-      pk[len + 1] = ' ';
-      pk[len + 2] = 0;
-      const char* f = strstr(padded, pk);
+      const char* f = chatFindKey(padded, k, len);
+      bool single = memchr(k, ' ', len) == NULL;
+      if (!f && single && len >= 3) {
+        if (k[len - 1] == 's') {
+          if (len >= 5) f = chatFindKey(padded, k, len - 1);
+        } else {
+          char t[44];
+          memcpy(t, k, len);
+          t[len] = 's';
+          f = chatFindKey(padded, t, len + 1);
+        }
+      }
       if (f) {
-        int mlen = len < msz - 1 ? len : msz - 1;
-        memcpy(matched, k, mlen);
-        matched[mlen] = 0;
-        return f + len + 2;   // after the space that ends the key
+        (*hits)++;
+        int w = 1;
+        for (int i = 0; i < len; i++) if (k[i] == ' ') w++;
+        if (w > *maxw) *maxw = w;
+        if (!first) {
+          first = f;
+          int mlen = len < msz - 1 ? len : msz - 1;
+          memcpy(matched, k, mlen);
+          matched[mlen] = 0;
+        }
       }
     }
     k = e ? e + 1 : k + len;
   }
-  return NULL;
+  return first;
+}
+
+static const char* chatMatchKeys(const char* padded, const char* keys, char* matched, int msz) {
+  int h, w;
+  return chatMatchRule(padded, keys, matched, msz, &h, &w);
 }
 
 // what the person said after the keyword, up to a joining word, at most CHAT_CAP_MAX characters
@@ -271,7 +321,7 @@ static bool chatPlainVerb(const char* cap) {
   return true;
 }
 
-// fill in % & $ @ . returns false if a piece is needed but empty (or a ^% piece does not suit what was said).
+// fill in % & $ @ #x . returns false if a piece is needed but empty (or a ^% piece does not suit what was said).
 static bool chatExpand(const char* t, int len, const char* name, const char* cap, const char* amp, const char* mem, char* out, int osz) {
   int o = 0;
   for (int i = 0; i < len && o < osz - 1; i++) {
@@ -281,7 +331,10 @@ static bool chatExpand(const char* t, int len, const char* name, const char* cap
       if (i + 1 < len && t[i + 1] == '%' && cap[0] && !chatPlainVerb(cap)) return false;
       continue;   // never printed
     }
-    if (c == '%') ins = cap;
+    if (c == '#' && i + 1 < len) {   // what the bot knows about this person: #h health, #l a liking, #d a pet, #p where they live, #t last topic
+      char w = t[++i];
+      ins = w == 'h' ? g_cf_h : w == 'l' ? g_cf_l : w == 'd' ? g_cf_d : w == 'p' ? g_cf_p : w == 't' ? g_cf_t : "";
+    } else if (c == '%') ins = cap;
     else if (c == '&') ins = amp;
     else if (c == '$') ins = mem;
     else if (c == '@') ins = name;
@@ -297,43 +350,127 @@ static bool chatExpand(const char* t, int len, const char* name, const char* cap
 }
 
 // the next usable template of a list. 'cyc' is the position to start from; it is advanced. 255 = start at 'seed'.
+// When the bot's last reply was a question (g_chat_avoidq) a template that ends in a question is skipped if another one fits,
+// so it does not fire question after question.
 static bool chatPick(const char* list, uint8_t* cyc, uint32_t seed, const char* name, const char* cap, const char* amp,
                      const char* mem, char* out, int osz) {
   int n = chatCountSegs(list);
   int start = (*cyc == 255) ? (int)(seed % (uint32_t)n) : (int)(*cyc % n);
-  for (int i = 0; i < n; i++) {
-    int idx = (start + i) % n;
-    const char* t;
-    int len;
-    chatSeg(list, idx, &t, &len);
-    if (chatExpand(t, len, name, cap, amp, mem, out, osz)) {
-      *cyc = (uint8_t)((idx + 1) % n);
-      return true;
+  for (int pass = 0; pass < (g_chat_avoidq ? 2 : 1); pass++) {
+    for (int i = 0; i < n; i++) {
+      int idx = (start + i) % n;
+      const char* t;
+      int len;
+      chatSeg(list, idx, &t, &len);
+      if (chatExpand(t, len, name, cap, amp, mem, out, osz)) {
+        if (pass == 0 && g_chat_avoidq) {
+          int ol = (int)strlen(out);
+          while (ol > 0 && out[ol - 1] == ' ') ol--;
+          if (ol > 0 && out[ol - 1] == '?') continue;
+        }
+        *cyc = (uint8_t)((idx + 1) % n);
+        return true;
+      }
     }
   }
   return false;
 }
 
 // ---------------------------------------------------------------------------------------------------------------
-// the people it remembers
+// what the bot knows about the person, and what it said last
 
-static ChatSender* chatSenderFor(uint16_t id) {
-  ChatSender* oldest = &g_chat_senders[0];
-  for (int i = 0; i < CHAT_SENDERS; i++) {
-    if (g_chat_senders[i].id == id) {
-      g_chat_senders[i].age = ++g_chat_tick;
-      return &g_chat_senders[i];
-    }
-    if (g_chat_senders[i].id == 0) {
-      oldest = &g_chat_senders[i];
-      break;
-    }
-    if ((uint16_t)(g_chat_tick - g_chat_senders[i].age) > (uint16_t)(g_chat_tick - oldest->age)) oldest = &g_chat_senders[i];
+static inline char chatLow(char c) { return (c >= 'A' && c <= 'Z') ? (char)(c + 32) : c; }
+
+// what kind of thing is this reply? Looks at the last sentence of it.
+static int chatKindOfText(const char* s) {
+  int n = (int)strlen(s);
+  while (n > 0 && (s[n - 1] == ' ' || s[n - 1] == '\n')) n--;
+  if (n == 0) return LK_NONE;
+  if (s[n - 1] != '?') return LK_STMT;
+  int st = 0;
+  for (int i = n - 2; i >= 0; i--) {
+    if (s[i] == '.' || s[i] == '!' || s[i] == '?') { st = i + 1; break; }
   }
-  memset(oldest, 0, sizeof(*oldest));
-  oldest->id = id;
-  oldest->age = ++g_chat_tick;
-  return oldest;
+  while (st < n && s[st] == ' ') st++;
+  char low[100];
+  int l = 0;
+  for (int i = st; i < n && l < (int)sizeof(low) - 1; i++) low[l++] = chatLow(s[i]);
+  low[l] = 0;
+  static const char* const how[] = {"how are you", "how is it going", "how are things", "how have you been", "how is your day", "how was your day",
+                                    "how was the day", "how are you going", "how you going", "how is your week", "how are you finding",
+                                    "how are you feeling", "how is it going", "hows it going", "how's it going", "how's your day", "how's the day"};
+  for (unsigned i = 0; i < sizeof(how) / sizeof(how[0]); i++) if (strstr(low, how[i])) return LK_HOWARE;
+  static const char* const aux[] = {"do ", "did ", "does ", "is ", "are ", "was ", "were ", "will ", "would ", "can ", "could ", "should ",
+                                    "want ", "have ", "has ", "had ", "any ", "got ", "been ", "shall ", "am ", "isn't ", "aren't ", "ever "};
+  for (unsigned i = 0; i < sizeof(aux) / sizeof(aux[0]); i++) if (strncmp(low, aux[i], strlen(aux[i])) == 0) return LK_QYN;
+  return LK_QOPEN;
+}
+
+// remember what the bot just said to this person (chatbotReply does it for its own replies; HikeBot calls this for the others)
+static void chatNoteText(CtxPerson* p, const char* text, uint32_t now_utc, int force_kind = LK_NONE) {
+  if (!p) return;
+  int k = force_kind ? force_kind : chatKindOfText(text);
+  p->last_kind = (uint8_t)k;
+  p->kind_ts = now_utc;
+  p->kind_tick = g_chat_tick;
+}
+
+// is this a question? (a '?' or it starts with a question word)
+static bool chatIsQuestion(const char* raw, const char* norm) {
+  if (strchr(raw, '?')) return true;
+  static const char* const w[] = {"who", "what", "when", "where", "why", "how", "which", "can", "could", "do", "does", "is", "are",
+                                  "will", "would", "should", "did", "have", "has"};
+  const char* e = strchr(norm, ' ');
+  int len = e ? (int)(e - norm) : (int)strlen(norm);
+  for (unsigned i = 0; i < sizeof(w) / sizeof(w[0]); i++) if (chatWordIs(norm, len, w[i])) return true;
+  return false;
+}
+
+// the short reply, with leading and trailing filler words taken off ("oh yeah mate" -> "yeah"). 'core' gets the rest.
+static bool chatCore(const char* norm, char* core, int cap) {
+  static const char* const lead[] = {"oh", "ah", "um", "umm", "well", "so", "ok so", "yeah but", "hey"};
+  static const char* const trail[] = {"mate", "man", "thanks", "though", "really", "actually", "honestly", "eh", "hey", "friend", "bot", "buddy",
+                                      "thank you", "please", "at all", "i guess", "i think", "to be honest", "too", "as well"};
+  char t[CHAT_WORK_MAX];
+  snprintf(t, sizeof(t), "%s", norm);
+  int words = 1;
+  for (const char* q = t; *q; q++) if (*q == ' ') words++;
+  if (words > 7) return false;
+  for (bool again = true; again;) {
+    again = false;
+    for (unsigned i = 0; i < sizeof(lead) / sizeof(lead[0]); i++) {
+      int l = (int)strlen(lead[i]);
+      if (strncmp(t, lead[i], l) == 0 && t[l] == ' ') { memmove(t, t + l + 1, strlen(t + l + 1) + 1); again = true; }
+    }
+    for (unsigned i = 0; i < sizeof(trail) / sizeof(trail[0]); i++) {
+      int l = (int)strlen(trail[i]), n = (int)strlen(t);
+      if (n > l + 1 && strcmp(t + n - l, trail[i]) == 0 && t[n - l - 1] == ' ') { t[n - l - 1] = 0; again = true; }
+    }
+  }
+  if (!t[0]) return false;
+  snprintf(core, cap, "%s", t);
+  return true;
+}
+
+// the short-reply table: -1 = nothing fits
+static int chatCtxFind(const char* norm, const CtxPerson* p, uint32_t now_utc) {
+  static char core[CHAT_WORK_MAX];
+  if (!chatCore(norm, core, sizeof(core))) return -1;
+  bool fresh = ctxKindFresh(p, now_utc, g_chat_tick);
+  for (int i = 0; i < CHAT_CTX_COUNT; i++) {
+    uint16_t m = CHAT_CTX[i].kinds;
+    if (m != 0 && !(fresh && (m & (1u << p->last_kind)))) continue;
+    if (ctxIs(core, CHAT_CTX[i].keys)) return i;
+  }
+  return -1;
+}
+
+static void chatFillFacts(const CtxPerson* p) {
+  ctxFactPhrase(p, 'h', g_cf_h, sizeof(g_cf_h));
+  ctxFactPhrase(p, 'l', g_cf_l, sizeof(g_cf_l));
+  ctxFactPhrase(p, 'd', g_cf_d, sizeof(g_cf_d));
+  ctxFactPhrase(p, 'p', g_cf_p, sizeof(g_cf_p));
+  g_cf_t[0] = 0;
 }
 
 // ---------------------------------------------------------------------------------------------------------------
@@ -369,8 +506,9 @@ static int chatbotReply(const char* sender, int slen, const char* text, int budg
   g_chat_joke[0] = 0;
   if (!g_chat_ready) {
     memset(g_chat_cyc, 255, sizeof(g_chat_cyc));
+    memset(g_chat_ctx_cyc, 255, sizeof(g_chat_ctx_cyc));
     memset(g_chat_jcyc, 255, sizeof(g_chat_jcyc));
-    g_chat_fb = g_chat_mem_cyc = g_chat_rep_cyc = g_chat_empty_cyc = 255;
+    g_chat_fb = g_chat_fbq = g_chat_mem_cyc = g_chat_rep_cyc = g_chat_empty_cyc = g_chat_back_cyc = 255;
     g_chat_ready = true;
   }
   if (budget > BOT_MSG_MAX) budget = BOT_MSG_MAX;
@@ -384,8 +522,15 @@ static int chatbotReply(const char* sender, int slen, const char* text, int budg
 
   static char buf[CHAT_WORK_MAX + 8];
   const char* none = "";
-  ChatSender* who = chatSenderFor(chatHash(name, (int)strlen(name)));
+  g_chat_tick++;
+  CtxPerson* who = ctxPerson(chatHash(name, (int)strlen(name)));
+  if (who->seen_at == 0) who->seen_at = now_utc ? now_utc : g_chat_tick;
+  chatFillFacts(who);
+  bool fresh = ctxKindFresh(who, now_utc, g_chat_tick);
+  g_chat_avoidq = fresh && (who->last_kind == LK_HOWARE || who->last_kind == LK_QOPEN || who->last_kind == LK_QYN);
   bool ok = false;
+  int best = -1;       // the rule that answered (-1 = none)
+  bool joke_rule = false;
 
   if (norm[0] == 0) {   // just "!"
     ok = chatPick(CHAT_EMPTY, &g_chat_empty_cyc, seed, name, none, none, none, buf, sizeof(buf));
@@ -394,19 +539,31 @@ static int chatbotReply(const char* sender, int slen, const char* text, int budg
     snprintf(padded, sizeof(padded), " %s ", norm);
     uint16_t h = chatHash(norm, (int)strlen(norm));
 
-    int best = -1;
+    // score every rule: priority first, then how long the matched phrase is, then how many of its keys matched
     const char* best_after = NULL;
     static char best_key[44];
     best_key[0] = 0;
+    int best_score = -1;
     for (int i = 0; i < CHAT_RULE_COUNT; i++) {
-      if (best >= 0 && CHAT_RULES[i].prio <= CHAT_RULES[best].prio) continue;
+      int pr = CHAT_RULES[i].prio;
+      if (best >= 0 && pr * 100 + 52 <= best_score) continue;   // cannot beat the best so far
       char mk[44];
-      const char* after = chatMatchKeys(padded, CHAT_RULES[i].keys, mk, sizeof(mk));
-      if (after) {
+      int hits, maxw;
+      const char* after = chatMatchRule(padded, CHAT_RULES[i].keys, mk, sizeof(mk), &hits, &maxw);
+      if (!after) continue;
+      int score = pr * 100 + (maxw > 5 ? 5 : maxw) * 8 + (hits > 4 ? 4 : hits) * 3;
+      if (score > best_score) {
         best = i;
+        best_score = score;
         best_after = after;
         memcpy(best_key, mk, sizeof(best_key));
       }
+    }
+    // a long question that only matched a bare question word ("what is the capital of mongolia") is not one the rules can answer
+    if (best >= 0 && CHAT_RULES[best].prio <= 15 && chatIsQuestion(text, norm)) {
+      int words = 1;
+      for (const char* q = norm; *q; q++) if (*q == ' ') words++;
+      if (words >= 4) best = -1;
     }
     int prio = best >= 0 ? CHAT_RULES[best].prio : 0;
     int topic = -1;   // a joke topic the message is about
@@ -414,20 +571,31 @@ static int chatbotReply(const char* sender, int slen, const char* text, int budg
       char tk[44];
       if (chatMatchKeys(padded, CHAT_JOKE_TOPICS[t].keys, tk, sizeof(tk))) topic = t;
     }
-    bool plain = false;   // the reply came from a rule or the fallback (not a repeat or a memory)
+    bool plain = false;   // the reply came from a rule or the fallback (not a repeat, a memory or a short reply)
+
+    // a short reply to what the bot just said ("yes", "lol", "why", "good"): safety words still win
+    if (prio < 90) {
+      int ci = chatCtxFind(norm, who, now_utc);
+      if (ci >= 0) {
+        ok = chatPick(CHAT_CTX[ci].replies, &g_chat_ctx_cyc[ci], seed, name, none, none, who->mem, buf, sizeof(buf));
+        if (ok) best = -1;
+      }
+    }
 
     // said twice in a row, and recently (safety words are always answered; a hello, a thanks or a goodbye is never "a repeat")
     bool recent;
     if (now_utc != 0 && who->last_ts != 0) recent = now_utc >= who->last_ts && (now_utc - who->last_ts) <= CHAT_REPEAT_SECS;
     else recent = (uint16_t)(g_chat_tick - who->last_tick) <= CHAT_REPEAT_TICKS;
-    if (prio < 90 && prio != 38 && recent && who->last_hash == h) {
+    if (!ok && prio < 90 && prio != 38 && recent && who->last_hash == h) {
       ok = chatPick(CHAT_REPEAT, &g_chat_rep_cyc, seed, name, none, none, none, buf, sizeof(buf));
-    } else if (prio < 20 && who->mem[0] && (seed & 1)) {   // nothing much matched: go back to something they said
+      if (ok) best = -1;
+    } else if (!ok && prio < 20 && who->mem[0] && (seed & 1)) {   // nothing much matched: go back to something they said
       ok = chatPick(CHAT_MEMORY, &g_chat_mem_cyc, seed, name, none, none, who->mem, buf, sizeof(buf));
-      if (ok) who->mem[0] = 0;
+      if (ok) { who->mem[0] = 0; best = -1; }
     }
     if (!ok && best >= 0 && (CHAT_RULES[best].flags & CHAT_JOKE) && topic >= 0) {   // "tell me a joke about hills"
       ok = chatPick(CHAT_JOKE_TOPICS[topic].jokes, &g_chat_jcyc[topic], seed, name, none, none, none, buf, sizeof(buf));
+      if (ok) joke_rule = true;
     }
     if (!ok && best >= 0) {
       plain = true;
@@ -436,14 +604,28 @@ static int chatbotReply(const char* sender, int slen, const char* text, int budg
       chatReflect(cap_raw, cap, sizeof(cap));
       snprintf(amp_raw, sizeof(amp_raw), "%s%s%s", best_key, cap_raw[0] ? " " : "", cap_raw);
       chatReflect(amp_raw, amp, sizeof(amp));
+      snprintf(g_cf_t, sizeof(g_cf_t), "%s", who->topics[0] && CHAT_RULES[who->topics[0] - 1].label ? CHAT_RULES[who->topics[0] - 1].label : "");
       ok = chatPick(CHAT_RULES[best].replies, &g_chat_cyc[best], seed, name, cap, amp, who->mem, buf, sizeof(buf));
       if (ok && (CHAT_RULES[best].flags & CHAT_REMEMBER) && cap[0]) {   // keep it for later
-        snprintf(who->mem, sizeof(who->mem), "%.*s", CHAT_CAP_MAX + 8, amp);
+        snprintf(who->mem, sizeof(who->mem), "%.*s", CTX_MEM_LEN - 1, amp);
+      }
+      if (ok && CHAT_RULES[best].label && (who->topics[0] != best + 1)) {   // the last few topics, newest first
+        who->topics[2] = who->topics[1];
+        who->topics[1] = who->topics[0];
+        who->topics[0] = (uint16_t)(best + 1);
       }
     }
     if (!ok) {
       plain = true;
-      ok = chatPick(CHAT_FALLBACK, &g_chat_fb, seed, name, none, none, none, buf, sizeof(buf));
+      best = -1;
+      // nothing fits. Not a question: sometimes go back to what they were talking about. A question: say honestly that it is not known.
+      bool isq = chatIsQuestion(text, norm);
+      if (!isq && fresh && who->topics[0] && CHAT_RULES[who->topics[0] - 1].label && ((seed >> 4) & 1)) {
+        snprintf(g_cf_t, sizeof(g_cf_t), "%s", CHAT_RULES[who->topics[0] - 1].label);
+        ok = chatPick(CHAT_BACK, &g_chat_back_cyc, seed, name, none, none, none, buf, sizeof(buf));
+      }
+      if (!ok && isq) ok = chatPick(CHAT_FALLBACK_Q, &g_chat_fbq, seed, name, none, none, none, buf, sizeof(buf));
+      if (!ok) ok = chatPick(CHAT_FALLBACK, &g_chat_fb, seed, name, none, none, none, buf, sizeof(buf));
     }
     // now and then (1 in 10) a joke about what is being talked about follows, never after safety, toilet, joke or goodbye replies
     if (ok && plain) {
@@ -454,9 +636,21 @@ static int chatbotReply(const char* sender, int slen, const char* text, int budg
       }
     }
     who->last_hash = h;
+    // remember what kind of thing was said, so a short reply to it can be answered to fit
+    if (ok) {
+      int kind = chatKindOfText(buf);
+      if (best >= 0 && CHAT_RULES[best].prio >= 90) kind = LK_SAFETY;
+      else if (joke_rule || (best >= 0 && (CHAT_RULES[best].flags & CHAT_JOKE))) kind = LK_JOKE;
+      else if (kind == LK_STMT && best >= 0 && CHAT_RULES[best].prio >= 50) kind = LK_TIP;
+      if (g_chat_joke[0]) kind = LK_JOKE;
+      who->last_kind = (uint8_t)kind;
+      who->kind_ts = now_utc;
+      who->kind_tick = g_chat_tick;
+    }
   }
   who->last_tick = g_chat_tick;
   who->last_ts = now_utc;
+  g_chat_last_p = who;
   if (!ok) return 0;
 
   // finish: never start with '!' or '*', capital letter first, cut to the budget at a word boundary

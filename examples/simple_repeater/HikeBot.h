@@ -101,6 +101,7 @@ struct HikeCtx {
 #define HP_AWAIT_DUR 0x02
 #define HP_HINT_SEEN 0x04
 #define HP_ASSUMED   0x08   // the running timer's trail was assumed (same as last time): a trail name or "off trail" corrects it
+#define HP_MULTIDAY  0x10   // the running timer is for a hike of more than a day (they said so): it is kept for up to 7 days
 
 // what last_trail / t_trail can hold besides a trail number (0 or more)
 #define HT_NONE     (-1)    // nothing known
@@ -118,6 +119,17 @@ struct HikeCtx {
 #define HA_COMPARE 4   // "Compare X with which trail?"   the answer is the other trail; ask_a is the first one
 #define HA_DEST    5   // "Where are you headed?"         the answer is a place, a trail, or "not sure"
 #define HA_REMIND  6   // "What time?"                    the answer is a time; the reminder text is in g_rpend_text
+#define HA_FINISH  7   // "Are you finished?"             yes stops the timer; ask_a is the hike named (a trail number or HT_*)
+#define HA_RESTART 8   // "Drop the old timer?"           yes starts the new one; ask_a = (trail + 8) | 0x4000 if the trail was assumed
+#define HA_CKTRAIL 9   // "Which hike is that?"           after "I made it to the top" with no timer; ask_a is the direction (HD_*)
+#define HA_CKDUR   10  // "How long did it take?"         the answer is a duration; ask_a = (trail + 8) | (direction << 8)
+#define HA_HOWWAS  11  // "How was it?"                   the answer is how the hike went; ask_a = trail + 8
+
+// which way the walk goes after a checkpoint ("I made it to the top": the way back is downhill)
+#define HD_NONE 0
+#define HD_DOWN 1   // they reached a high point: the way back is downhill
+#define HD_UP   2   // they reached a low point: the way back is uphill
+#define HD_MID  3   // halfway, a turnaround or somewhere that does not say
 #define HF_TIME 1
 #define HF_DIST 2
 #define HF_GRADE 4
@@ -142,9 +154,18 @@ struct HikePerson {
   uint8_t ask;                // HA_*: the question just asked of this person, 0 = none
   int16_t ask_a;              // what that question needs to remember
   uint32_t last_ts;           // UTC seconds of this person's last message, 0 = unknown (for "welcome back")
+  uint32_t t_mid;             // UTC seconds of the last checkpoint on the running hike ("made it to the top"), 0 = none
+  uint8_t t_dir;              // HD_*: which way the walk goes after that checkpoint
+  uint8_t t_ckn;              // how many checkpoints so far
 };
 
-static HikePerson g_hike_people[HIKE_PEOPLE];
+// the 50 people live in PSRAM (PsBuf.h, internal RAM if there is no PSRAM), made the first time they are used
+static HikePerson* g_hike_people_p = NULL;
+static inline HikePerson* hikePeopleArr() {
+  if (!g_hike_people_p) g_hike_people_p = (HikePerson*)psBuf(sizeof(HikePerson) * HIKE_PEOPLE);
+  return g_hike_people_p;
+}
+#define g_hike_people (hikePeopleArr())
 static uint16_t g_hike_tick = 0;
 static bool g_hike_ready = false;
 static uint8_t g_hike_cyc[HIKE_TOPIC_COUNT];
@@ -152,6 +173,8 @@ static uint8_t g_hike_cyc[HIKE_TOPIC_COUNT];
 // a running hike timer older than this is treated as left on (the same limit hbDoFinish uses), so it no longer
 // protects its slot
 #define HIKE_TIMER_LIVE_SECS (16UL * 3600UL)
+// a hike that is not a listed trail (or one they call a multi-day hike) can take days: its timer is kept up to 7 days
+#define HIKE_TIMER_LONG_SECS (7UL * 86400UL)
 
 // when every slot holds a live timer, a new person gets this scratch slot: it works for one request and is not remembered
 static HikePerson g_hike_temp;
@@ -161,10 +184,14 @@ static HikePerson g_hike_temp;
 static uint16_t g_rpend_id = 0;
 static char g_rpend_text[REM_TEXT_MAX + 1];
 
+static inline uint32_t hikeTimerLimit(const HikePerson* p) {
+  return ((p->flags & HP_MULTIDAY) || p->t_trail < 0) ? HIKE_TIMER_LONG_SECS : HIKE_TIMER_LIVE_SECS;   // a listed trail is a day walk
+}
+
 static bool hikeTimerLive(const HikePerson* p, uint32_t now_utc) {
   if (p->t_start == 0) return false;
   if (now_utc == 0 || now_utc < p->t_start) return true;   // clock not set / went backwards: keep the timer
-  return (now_utc - p->t_start) <= HIKE_TIMER_LIVE_SECS;
+  return (now_utc - p->t_start) <= hikeTimerLimit(p);
 }
 
 // the person's slot. Order: their own slot, a free slot, the oldest slot WITHOUT a live hike timer. If every slot has a
@@ -272,7 +299,8 @@ static HB_NOINLINE void hbParts(HbOut* o, const char* text) {
 static void hbFmtMin(int m, char* out, int osz) {
   if (m < 0) m = 0;
   int h = m / 60, mm = m % 60;
-  if (h == 0) snprintf(out, osz, "%d min", mm);
+  if (m >= 2 * 1440) snprintf(out, osz, "%d days %d hr", m / 1440, (m % 1440) / 60);
+  else if (h == 0) snprintf(out, osz, "%d min", mm);
   else if (mm == 0) snprintf(out, osz, "%d hr", h);
   else snprintf(out, osz, "%d hr %d min", h, mm);
 }
@@ -864,7 +892,12 @@ static bool hbLastOk(HbCtx* H) {
 }
 
 // copies of the sentence's words for searches that mark words as used (static: keeps the stack small)
-static HbWords g_hb_scratch[3];
+static HbWords* g_hb_scratch_p = NULL;   // in PSRAM
+#define g_hb_scratch (hbScratchArr())
+static inline HbWords* hbScratchArr() {
+  if (!g_hb_scratch_p) g_hb_scratch_p = (HbWords*)psBuf(sizeof(HbWords) * 3);
+  return g_hb_scratch_p;
+}
 static HbWords* hbCopyWords(const HbWords* src, int k) {
   g_hb_scratch[k] = *src;
   return &g_hb_scratch[k];
@@ -1226,7 +1259,7 @@ static HB_NOINLINE void hbOffTrailReminder(HbCtx* H) {
 }
 
 // t_in: a trail number, HT_OFFTRAIL, HT_UNKNOWN or HT_NONE. assumed: it is the person's last hike, not named this time.
-static HB_NOINLINE int hbDoStart(HbCtx* H, int t_in, bool assumed) {
+static HB_NOINLINE int hbDoStart(HbCtx* H, int t_in, bool assumed, bool confirmed = false) {
   if (!H->clk.ok) {
     hbMsg(&H->o, "My clock isn't set, so I can't time your hike. Note your start time yourself.");
     hbTimerReminder(H);
@@ -1238,11 +1271,23 @@ static HB_NOINLINE int hbDoStart(HbCtx* H, int t_in, bool assumed) {
     hbTimerReminder(H);
     return H->o.n;
   }
+  // a timer is already running and it is not brand new: ask before throwing it away (it may be a multi-day hike)
+  if (p->t_start && !confirmed && H->c->now_utc > p->t_start && (H->c->now_utc - p->t_start) >= 600) {
+    char e[24];
+    hbFmtMin((int)((H->c->now_utc - p->t_start) / 60), e, sizeof(e));
+    hbMsg(&H->o, "You have a timer running for %s (%s so far). Drop it and start a new one? Say yes or no.",
+          p->t_trail >= 0 ? TRAILS[p->t_trail].name : "an unlisted hike", e);
+    p->ask = HA_RESTART;
+    p->ask_a = (int16_t)((t_in + 8) | (assumed ? 0x4000 : 0));
+    return H->o.n;
+  }
   int t = t_in;
   char tn[14];
   hbFmtClock(H->clk.mins, tn, sizeof(tn));
   char prev[40] = "";
-  if (p->t_start) {
+  if (p->t_start && confirmed) {
+    snprintf(prev, sizeof(prev), " (replaced your old timer)");
+  } else if (p->t_start) {
     char pc[14];
     long ps = ((long)p->t_start + HIKE_TZ_SECS) % 86400L;
     hbFmtClock((int)(ps / 60), pc, sizeof(pc));
@@ -1250,8 +1295,15 @@ static HB_NOINLINE int hbDoStart(HbCtx* H, int t_in, bool assumed) {
   }
   p->t_start = H->c->now_utc;
   p->t_trail = (int16_t)t;
+  p->t_mid = 0;
+  p->t_dir = HD_NONE;
+  p->t_ckn = 0;
   if (t != HT_NONE) p->last_trail = (int16_t)t;
   p->flags &= ~HP_AWAIT_DUR;
+  bool multi = hbHas(H->padded, "multi day;multiday;overnight;overnighter;two days;three days;four days;five days;2 days;3 days;4 days;5 days;"
+                                "couple of days;few days;several days;over the weekend;all weekend;a week;for days;two day;three day;2 day;3 day");
+  if (multi) p->flags |= HP_MULTIDAY;
+  else p->flags &= ~HP_MULTIDAY;
   bool guess = (assumed && t != HT_NONE) || t == HT_UNKNOWN;   // an assumed hike, or a name I don't know: a correction is welcome
   if (guess) p->flags |= HP_ASSUMED;
   else p->flags &= ~HP_ASSUMED;
@@ -1275,7 +1327,8 @@ static HB_NOINLINE int hbDoStart(HbCtx* H, int t_in, bool assumed) {
   } else {
     hbMsg(&H->o, "Timer started %s%s. Which trail are you on? Tell me and I'll compare your time later.", tn, prev);
   }
-  if (guess && H->o.n <= 1) hbMsg(&H->o, "Not right? Name the trail, or say off trail.");
+  if (multi) hbMsg(&H->o, "A multi-day hike: I'll keep this timer for up to 7 days.");
+  else if (guess && H->o.n <= 1) hbMsg(&H->o, "Not right? Name the trail, or say off trail.");
   bool glow = hbHas(H->padded, "glow worm;glow worms;glowworm;glowworms");
   if (glow && (t < 0 || hbIsGlowTrail(t))) {
     hbDoGlow(H);
@@ -1287,7 +1340,7 @@ static HB_NOINLINE int hbDoStart(HbCtx* H, int t_in, bool assumed) {
   return H->o.n;
 }
 
-static HB_NOINLINE void hbExplainElapsed(HbCtx* H, int elapsed, int t, bool from_clock) {
+static HB_NOINLINE void hbExplainElapsed(HbCtx* H, int elapsed, int t, bool from_clock, bool brief = false) {
   char e[20];
   hbFmtMin(elapsed, e, sizeof(e));
   HikePerson* p = H->who;
@@ -1326,7 +1379,7 @@ static HB_NOINLINE void hbExplainElapsed(HbCtx* H, int elapsed, int t, bool from
   if (cmp[0]) hbMsg(&H->o, "%s! %s in %s, %s.", pr, TRAILS[t].name, e, cmp);
   else hbMsg(&H->o, "%s! %s in %s.", pr, TRAILS[t].name, e);
   // speed
-  if (inf.dist100 >= 50 && elapsed >= 5) {
+  if (!brief && inf.dist100 >= 50 && elapsed >= 5) {
     int kmh100 = inf.dist100 * 60 / elapsed;
     char dk[14];
     hbFmtKm(inf.dist100, dk, sizeof(dk));
@@ -1356,32 +1409,225 @@ static HB_NOINLINE int hbDoFinish(HbCtx* H, int t_in) {
     int elapsed = el < 0 ? 0 : (int)(el / 60);
     int t = t_in != HT_NONE ? t_in : p->t_trail;
     p->flags &= ~(HP_ASSUMED | HP_OFFTRAIL);
-    if (elapsed > 16 * 60) {
+    uint32_t mid = p->t_mid;
+    uint8_t dir = p->t_dir;
+    uint32_t start = p->t_start;
+    if (elapsed > (int)(hikeTimerLimit(p) / 60)) {
       char e[20];
       hbFmtMin(elapsed, e, sizeof(e));
       hbMsg(&H->o, "That timer has run %s, so it was probably left on. Say I am starting now next time.", e);
       p->t_start = 0;
       p->t_trail = HT_NONE;
+      p->t_mid = 0;
+      p->t_dir = HD_NONE;
+      p->t_ckn = 0;
+      p->flags &= ~HP_MULTIDAY;
       return H->o.n;
     }
     p->t_start = 0;
     p->t_trail = HT_NONE;
+    p->t_mid = 0;
+    p->t_dir = HD_NONE;
+    p->t_ckn = 0;
+    p->flags &= ~HP_MULTIDAY;
     if (t != HT_NONE) p->last_trail = (int16_t)t;
-    hbExplainElapsed(H, elapsed, t, true);
+    bool split = mid > start && dir != HD_NONE && (long)(mid - start) / 60 >= 1 && (long)(mid - start) / 60 < elapsed;
+    hbExplainElapsed(H, elapsed, t, true, split);
+    if (split) {   // how the two halves went
+      int first = (int)((mid - start) / 60);
+      char a1[24], a2[24], tt[24];
+      hbFmtMin(first, a1, sizeof(a1));
+      hbFmtMin(elapsed - first, a2, sizeof(a2));
+      hbFmtMin(elapsed, tt, sizeof(tt));
+      if (dir == HD_DOWN) hbMsg(&H->o, "Up in %s, back down in %s, %s in total.", a1, a2, tt);
+      else if (dir == HD_UP) hbMsg(&H->o, "Down in %s, back up in %s, %s in total.", a1, a2, tt);
+      else hbMsg(&H->o, "First half %s, second half %s, %s in total.", a1, a2, tt);
+    }
+    if (elapsed >= 20 && H->o.n < BOT_Q_MAX) {   // how was it? (the answer is remembered and used when suggesting walks)
+      hbMsg(&H->o, "How was it?");
+      p->ask = HA_HOWWAS;
+      p->ask_a = (int16_t)(t + 8);
+    }
     return H->o.n;
   }
-  if (dur >= 0 && dur <= 16 * 60) {   // they told us how long they were out
+  if (dur >= 0 && dur <= ((p->flags & HP_MULTIDAY) || t_in < 0 ? 7 * 24 * 60 : 16 * 60)) {   // they told us how long they were out
     int t = t_in != HT_NONE ? t_in : (p->t_trail != HT_NONE ? p->t_trail : p->last_trail);
     p->t_start = 0;
     p->t_trail = HT_NONE;
-    p->flags &= ~(HP_AWAIT_DUR | HP_ASSUMED | HP_OFFTRAIL);
+    p->t_mid = 0;
+    p->t_dir = HD_NONE;
+    p->t_ckn = 0;
+    p->flags &= ~(HP_AWAIT_DUR | HP_ASSUMED | HP_OFFTRAIL | HP_MULTIDAY);
     if (t != HT_NONE) p->last_trail = (int16_t)t;
     hbExplainElapsed(H, dur, t, false);
+    if (dur >= 20 && H->o.n < BOT_Q_MAX) {
+      hbMsg(&H->o, "How was it?");
+      p->ask = HA_HOWWAS;
+      p->ask_a = (int16_t)(t + 8);
+    }
     return H->o.n;
   }
   p->flags |= HP_AWAIT_DUR;
   hbMsg(&H->o, "I don't have a start time for you. How long were you out? Say something like 2 hours.");
   return H->o.n;
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// finishing needs a yes, and checkpoints on the way ("I made it to the top", "halfway", "I'm at the bottom")
+
+// Are you finished? Only when a timer is running; with no timer there is nothing to stop, so the old question (how long were you out) is asked.
+static HB_NOINLINE int hbAskFinish(HbCtx* H, int t_in) {
+  HikePerson* p = H->who;
+  if (!(p->t_start && H->clk.ok && hbParseDuration(H->norm) < 0)) return hbDoFinish(H, t_in);
+  long el = (long)H->c->now_utc - (long)p->t_start;
+  char e[24];
+  hbFmtMin(el < 0 ? 0 : (int)(el / 60), e, sizeof(e));
+  hbMsg(&H->o, "Are you finished? You're %s in so far. Say yes to stop the timer.", e);
+  p->ask = HA_FINISH;
+  p->ask_a = (int16_t)t_in;
+  return H->o.n;
+}
+
+// 1 = yes, 2 = no, 0 = not an answer
+static int hbYesNo(HbCtx* H) {
+  if (hbWordCount(H->norm) > 6) return 0;
+  if (hbHas(H->padded, "no;nope;nah;not yet;not finished;not done;keep it;keep going;keep it going;still going;still walking;cancel;do not")) return 2;
+  if (hbHas(H->padded, "yes;yeah;yep;yup;sure;ok;okay;correct;finished;finish;done;stop;stop it;yes please;do it;go ahead;drop it;start it;i am finished;i am done"))
+    return 1;
+  return 0;
+}
+
+// which kind of walk a trail is, from how its distance is listed
+#define HK_RETURN  0
+#define HK_CIRCUIT 1
+#define HK_ONEWAY  2
+static int hbKindOf(const HikeInfo* inf) {
+  if (strstr(inf->f0, "circuit") || strstr(inf->f0, "loop")) return HK_CIRCUIT;
+  if (strstr(inf->f0, "one way") || strstr(inf->f0, "one-way")) return HK_ONEWAY;
+  return HK_RETURN;
+}
+
+// Is this message "I made it to the top / halfway / I'm at the bottom"? Returns HD_* or -1.
+static HB_NOINLINE int hbCkDir(HbCtx* H, bool timer_running) {
+  if (hbWordCount(H->norm) > 16) return -1;
+  bool strong = hbHas(H->padded, "made it to;made it up;made it down;made it halfway;made it half way;reached;i made it;we made it;got to the;i got to;we got to;"
+                                 "finally reached;just reached;just got to;finally made it;we have made it;i have made it;i have reached;we have reached");
+  bool weak = timer_running && hbHas(H->padded, "i am at;we are at;i am on;we are on;now at;now on;at the;on the;standing on;i am here;we are here;on top");
+  bool top = hbHas(H->padded, "top;summit;peak;ridge;ridgeline;lookout;crest;trig;trig point;high point;on top");
+  bool bot = hbHas(H->padded, "bottom;base;valley floor;valley;creek;rock pool;gorge;riverbed;river;pool;foot of the track;foot of the trail");
+  bool mid = hbHas(H->padded, "halfway;half way;midway;turnaround;turning around;turn around;turning back;heading back;head back;on my way back;"
+                              "on the way back;the falls;the waterfall;the junction;the saddle;the cave;the campsite;the hut;the lake;the end of the track;"
+                              "the end of the trail;the end of the walk;the end");
+  bool half = hbHas(H->padded, "halfway;half way;midway;turning around;turning back;heading back;head back;on my way back;on the way back");
+  if (half && !timer_running && !strong) return -1;   // "heading back" with no timer and no arrival is just chat
+  if (!(strong || weak || (half && timer_running))) return -1;
+  if (top && !bot) return HD_DOWN;
+  if (bot && !top) return HD_UP;
+  if (top || bot || mid) return HD_MID;
+  return -1;
+}
+
+// "Up in 1 hr 20 min. Allow about 1 hr 20 min back ...": the reply to a checkpoint. elapsed = minutes since the start (or as told).
+static HB_NOINLINE void hbCkReply(HbCtx* H, int elapsed, int dir, int t, bool multi) {
+  char e[24];
+  hbFmtMin(elapsed, e, sizeof(e));
+  HikeInfo inf;
+  bool listed = t >= 0;
+  int kind = HK_RETURN, tlo = -1, thi = -1;
+  if (listed) {
+    hbParseInfo(TRAILS[t].info, &inf);
+    kind = hbKindOf(&inf);
+    tlo = inf.tlo;
+    thi = inf.thi;
+  }
+  static const char* const praise[] = {"Great work", "Nice one", "Well done"};
+  const char* pr = praise[(H->c->seed >> 5) % 3];
+  char cmp[48] = "";
+  if (dir == HD_MID && listed && kind == HK_RETURN && tlo > 0 && elapsed >= 5) {   // halfway out and back: compare with half the listed time
+    int exp = (tlo + thi) / 4;
+    if (exp > 0) {
+      if (elapsed > exp * 115 / 100) snprintf(cmp, sizeof(cmp), ", a bit slower than the listed pace");
+      else if (elapsed < exp * 85 / 100) snprintf(cmp, sizeof(cmp), ", quicker than the listed pace");
+      else snprintf(cmp, sizeof(cmp), ", right on the listed pace");
+    }
+  }
+  if (dir == HD_DOWN) hbMsg(&H->o, "%s! Up in %s%s.", pr, e, cmp);
+  else if (dir == HD_UP) hbMsg(&H->o, "%s! Down in %s%s.", pr, e, cmp);
+  else hbMsg(&H->o, "%s! %s so far%s.", pr, e, cmp);
+  if (multi) return;   // a multi-day hike: no daylight sums for one day
+
+  // how long to get back, always on the careful side. The listed time left over is used when it is longer.
+  int rem = (thi > 0) ? thi - elapsed : -1;
+  int est;
+  const char* note = "";
+  if (kind == HK_ONEWAY) {
+    est = rem > 0 ? rem : elapsed / 2;
+  } else if (kind == HK_CIRCUIT) {
+    est = rem > 0 ? rem : elapsed;
+    if (dir == HD_UP && elapsed * 13 / 10 > est) est = elapsed * 13 / 10;
+  } else {
+    est = elapsed;                                    // back at least as long as the way out
+    if (dir == HD_UP) est = elapsed * 13 / 10;        // the way back is the climb
+    if (rem > est) est = rem;
+  }
+  if (est < 5) est = 5;
+  if (dir == HD_UP) note = " The climb is at the end, so go steady.";
+  else if (dir == HD_DOWN) note = " Downhills can be slow on tired legs.";
+  char a[24];
+  hbFmtMin(est, a, sizeof(a));
+  if (kind == HK_ONEWAY) hbMsg(&H->o, "Allow about %s to go.%s", a, note);
+  else hbMsg(&H->o, "Allow about %s back.%s", a, note);
+  if (H->clk.ok) hbDaylightVerdict(H, H->clk.mins, est);
+}
+
+static HB_NOINLINE int hbCheckpoint(HbCtx* H, int dir) {
+  HikePerson* P = H->who;
+  if (P->t_start && H->clk.ok) {
+    long el = (long)H->c->now_utc - (long)P->t_start;
+    int elapsed = el < 0 ? 0 : (int)(el / 60);
+    int t = P->t_trail;
+    P->t_mid = H->c->now_utc;
+    P->t_dir = (uint8_t)dir;
+    if (P->t_ckn < 255) P->t_ckn++;
+    if (t >= 0 && dir != HD_MID) {
+      HikeInfo inf;
+      hbParseInfo(TRAILS[t].info, &inf);
+      if (hbKindOf(&inf) == HK_ONEWAY) {   // the top is the end of a one-way walk
+        hbMsg(&H->o, "You made it! Is that the end of the walk? Say yes and I'll stop the timer.");
+        P->ask = HA_FINISH;
+        P->ask_a = (int16_t)t;
+        return H->o.n;
+      }
+    }
+    hbCkReply(H, elapsed, dir, t, (P->flags & HP_MULTIDAY) != 0);
+    return H->o.n;
+  }
+  // no timer: use the hike we were talking about, or ask which one
+  int t = P->last_trail;
+  if (t >= 0) {
+    hbMsg(&H->o, "Great work! I'll take it you mean the %s. How long did it take to get there?", TRAILS[t].name);
+    P->ask = HA_CKDUR;
+    P->ask_a = (int16_t)((t + 8) | (dir << 8));
+    return H->o.n;
+  }
+  hbMsg(&H->o, "Great work! Which hike is that?");
+  P->ask = HA_CKTRAIL;
+  P->ask_a = (int16_t)dir;
+  return H->o.n;
+}
+
+// how a hike went: HFB_* or 0
+static int hbFeedbackKind(const char* padded) {
+  if (hbHas(padded, "steep;stairs;climb;hills;uphill;killer climb")) return HFB_STEEP;
+  if (hbHas(padded, "hard;tough;difficult;exhausting;brutal;gruelling;grueling;long;too long;wrecked")) return HFB_HARD;
+  if (hbHas(padded, "crowded;busy;packed;too many people;full of people;people everywhere")) return HFB_CROWDED;
+  if (hbHas(padded, "wet;muddy;slippery;rain;raining;leeches;boggy")) return HFB_WET;
+  if (hbHas(padded, "easy;too easy;gentle;flat;relaxing;relaxed;stroll")) return HFB_EASY;
+  if (hbHas(padded, "short;quick;too short")) return HFB_SHORT;
+  if (hbHas(padded, "loved;love;great;amazing;awesome;beautiful;fantastic;brilliant;best;ripper;stunning;gorgeous;wonderful;fun;good;lovely;excellent;superb"))
+    return HFB_LOVED;
+  if (hbHas(padded, "ok;okay;alright;fine;decent;not bad;average;so so;meh")) return HFB_OK;
+  return 0;
 }
 
 // ---------------------------------------------------------------------------------------------------------------
@@ -1914,6 +2160,16 @@ static void hbFmtItem(const Trail* tr, char* out, int osz) {
 
 static HB_NOINLINE int hbSuggestList(HbCtx* H, bool more) {
   HikePerson* p = H->who;
+  // they said their last walk was steep or hard: unless they asked for a grade, keep the suggestions gentle
+  bool gentle = false;
+  {
+    CtxPerson* fcp = ctxFindPerson(p->id);
+    if (!more && !p->sg_ghi && fcp && (fcp->fb == HFB_STEEP || fcp->fb == HFB_HARD)) {
+      p->sg_glo = 1;
+      p->sg_ghi = 3;
+      gentle = true;
+    }
+  }
   static int idx[TRAIL_COUNT];
   static int sc[TRAIL_COUNT];
   int cnt = 0;
@@ -1947,7 +2203,7 @@ static HB_NOINLINE int hbSuggestList(HbCtx* H, bool more) {
   int shown = 0;
   static char cur[BOT_MSG_MAX + 1];
   cur[0] = 0;
-  const char* head = relaxed ? "Closest matches: " : "Try: ";
+  const char* head = relaxed ? "Closest matches: " : gentle ? "Kept gentle after your last walk. Try: " : "Try: ";
   snprintf(cur, sizeof(cur), "%s", head);
   bool first_in_msg = true;
   int msgs_started = 1;
@@ -2570,10 +2826,19 @@ static void hbDueLabel(uint32_t due, uint32_t now, char* out, int osz) {
 
 static const char* hbRemindHelp = "Try: remind me at 10am on Saturday to take my hiking boots. Or: remind me in 2 hours to ...";
 
+// "cancel reminder 2", "cancel my second reminder": 1..3, or 0 if no number is named
+static int hbRemNum(const char* padded) {
+  static const char* const w[3] = {"1;one;first;1st", "2;two;second;2nd", "3;three;third;3rd"};
+  for (int n = 0; n < 3; n++) if (hbHas(padded, w[n])) return n + 1;
+  return 0;
+}
+
 static HB_NOINLINE int hbRemindChat(HbCtx* H, const char* src, uint16_t id) {
   bool list_q = hbHas(H->padded, "my reminder;my reminders;what reminders;any reminders;do i have a reminder;show reminders;list reminders;list my reminders");
-  bool cancel_q = hbHas(H->padded, "cancel my reminder;cancel my reminders;cancel reminder;cancel the reminder;delete my reminder;delete reminder;"
-                                   "remove my reminder;remove reminder;clear my reminder;clear my reminders;forget my reminder;stop my reminder");
+  bool cancel_q = hbHas(H->padded, "cancel my reminder;cancel my reminders;cancel reminder;cancel reminders;cancel the reminder;cancel all my reminders;cancel all reminders;"
+                                   "delete my reminder;delete my reminders;delete reminder;delete all reminders;remove my reminder;remove my reminders;remove reminder;"
+                                   "clear my reminder;clear my reminders;clear all reminders;forget my reminder;forget my reminders;stop my reminder;stop my reminders;"
+                                   "cancel my first reminder;cancel my second reminder;cancel my third reminder");
   static char lc[CHAT_WORK_MAX + 8];
   hbLower(src, lc, sizeof(lc));
   // where the arguments of "remind me ..." start
@@ -2592,20 +2857,40 @@ static HB_NOINLINE int hbRemindChat(HbCtx* H, const char* src, uint16_t id) {
   if (hbSafetyWins(H->padded, true)) return 0;   // a real emergency comes first (snake, tick and gear words do not count here)
 
   if (args < 0 && cancel_q) {
-    RemindItem* r = remindFor(id);
-    if (!r) { hbMsg(&H->o, "You don't have a reminder set."); return H->o.n; }
-    char t[REM_TEXT_MAX + 1];
-    strcpy(t, r->text);
-    remindCancel(id);
-    hbMsg(&H->o, "Cancelled your reminder: %s", t);
+    int have = remindCountFor(id);
+    if (!have) { hbMsg(&H->o, "You don't have a reminder set."); return H->o.n; }
+    int num = hbRemNum(H->padded);
+    bool all = hbHas(H->padded, "all;every;everything;cancel my reminders;cancel reminders;delete my reminders;delete reminders;remove my reminders;"
+                                "remove reminders;clear my reminders;clear reminders;stop my reminders;forget my reminders");
+    if (num > 0 && !all) {
+      RemindItem* r = remindNth(id, num - 1);
+      if (!r) { hbMsg(&H->o, "You only have %d reminder%s. Say my reminders to see them.", have, have == 1 ? "" : "s"); return H->o.n; }
+      char t[REM_TEXT_MAX + 1];
+      strcpy(t, r->text);
+      remindCancelNth(id, num - 1);
+      hbMsg(&H->o, "Cancelled reminder %d: %s", num, t);
+    } else if (all || have == 1) {
+      char t[REM_TEXT_MAX + 1];
+      strcpy(t, remindNth(id, 0)->text);
+      int n = remindCancelAll(id);
+      if (n == 1) hbMsg(&H->o, "Cancelled your reminder: %s", t);
+      else hbMsg(&H->o, "Cancelled all %d of your reminders.", n);
+    } else {
+      hbMsg(&H->o, "You have %d reminders. Say cancel reminder 1, 2 or 3, or cancel all.", have);
+    }
     return H->o.n;
   }
   if (args < 0 && list_q) {
-    RemindItem* r = remindFor(id);
-    if (!r) { hbMsg(&H->o, "You don't have a reminder set. %s", hbRemindHelp); return H->o.n; }
-    char lab[64];
-    hbDueLabel(r->due, H->c->now_utc, lab, sizeof(lab));
-    hbMsg(&H->o, "Your reminder: %s: %s", lab, r->text);
+    int have = remindCountFor(id);
+    if (!have) { hbMsg(&H->o, "You don't have a reminder set. %s", hbRemindHelp); return H->o.n; }
+    for (int n = 0; n < have; n++) {
+      RemindItem* r = remindNth(id, n);
+      if (!r) break;
+      char lab[64];
+      hbDueLabel(r->due, H->c->now_utc, lab, sizeof(lab));
+      if (have == 1) hbMsg(&H->o, "Your reminder: %s: %s", lab, r->text);
+      else hbMsg(&H->o, "Reminder %d of %d: %s: %s", n + 1, have, lab, r->text);
+    }
     return H->o.n;
   }
   if (cancel_q) return 0;   // "remind me ... cancel my reminder" is too mixed up to act on
@@ -2731,17 +3016,17 @@ static HB_NOINLINE int hbRemindChat(HbCtx* H, const char* src, uint16_t id) {
   int r = remindAdd(id, H->c->sender, H->c->slen, text, due, &cut);
   char lab[64];
   if (r == 1) {
-    RemindItem* old = remindFor(id);
-    hbDueLabel(old->due, H->c->now_utc, lab, sizeof(lab));
-    hbMsg(&H->o, "You already have a reminder: %s: %s", lab, old->text);
-    hbMsg(&H->o, "Say cancel my reminder first, then set the new one.");
+    hbMsg(&H->o, "You already have %d reminders, which is the limit. Say cancel reminder 1, 2 or 3 first.", REM_PER_PERSON);
     return H->o.n;
   }
+  if (r == 3) { hbMsg(&H->o, "You already have that reminder set."); return H->o.n; }
   if (r == 2) { hbMsg(&H->o, "Reminders are full right now. Try again later."); return H->o.n; }
-  RemindItem* it = remindFor(id);
+  RemindItem* it = g_rem_last;
+  int have = remindCountFor(id);
   hbDueLabel(due, H->c->now_utc, lab, sizeof(lab));
   hbMsg(&H->o, "Reminder set for %s: %s%s", lab, it->text, cut ? " (text cut to fit)" : "");
-  hbMsg(&H->o, "Best effort: lost if the repeater restarts, and everyone on this channel can read it.");
+  if (have == 1) hbMsg(&H->o, "Best effort: lost if the repeater restarts, and everyone on this channel can read it.");
+  else hbMsg(&H->o, "You have %d of %d reminders set.", have, REM_PER_PERSON);
   return H->o.n;
 }
 
@@ -2952,6 +3237,78 @@ static HB_NOINLINE int hbPending(HbCtx* H, const char* src, uint16_t rid) {
       g_rpend_id = 0;
       return hbRemindChat(H, comp, rid);
     }
+    case HA_FINISH: {   // "Are you finished?"
+      if (!P->t_start) return 0;
+      int yn = hbYesNo(H);
+      if (yn == 1) return hbDoFinish(H, ask_a);
+      if (yn == 2) {
+        int dir = hbCkDir(H, true);   // "no, I'm only at the bottom": a checkpoint
+        if (dir >= 0) return hbCheckpoint(H, dir);
+        hbMsg(&H->o, "OK, I'll keep timing you.");
+        return H->o.n;
+      }
+      return 0;   // not an answer: the message is dealt with as usual and the timer keeps running
+    }
+    case HA_RESTART: {   // "Drop the old timer and start a new one?"
+      int yn = hbYesNo(H);
+      if (yn == 1) return hbDoStart(H, (ask_a & 0xFF) - 8, (ask_a & 0x4000) != 0, true);
+      if (yn == 2) {
+        hbMsg(&H->o, "OK, your timer keeps running.");
+        return H->o.n;
+      }
+      return 0;
+    }
+    case HA_CKTRAIL: {   // "Which hike is that?"
+      int dir = ask_a & 3;
+      int t = HT_NONE;
+      HbHit h = hbFind(w, 1);
+      if (h.ok && h.dist == 0) t = h.idx;
+      else if (hbHas(H->padded, HB_OFFTRAIL_PHRASES)) t = HT_OFFTRAIL;
+      else if (hbHas(H->padded, "not sure;no idea;do not know;dunno;skip;never mind;forget it")) {
+        hbMsg(&H->o, "No worries. Well done anyway!");
+        return H->o.n;
+      } else if (hbUnlistedName(H)) t = HT_UNKNOWN;
+      if (t == HT_NONE) return 0;
+      if (t >= 0) P->last_trail = (int16_t)t;
+      if (t >= 0) hbMsg(&H->o, "The %s, nice. How long did it take to get there?", TRAILS[t].name);
+      else hbMsg(&H->o, "Righto. How long did it take to get there?");
+      P->ask = HA_CKDUR;
+      P->ask_a = (int16_t)((t + 8) | (dir << 8));
+      return H->o.n;
+    }
+    case HA_CKDUR: {   // "How long did it take to get there?"
+      int t = (ask_a & 0xFF) - 8;
+      int dir = (ask_a >> 8) & 3;
+      int d = hbParseDuration(H->norm);
+      if (d >= 0 && d <= 7 * 24 * 60) {
+        hbCkReply(H, d, dir, t, false);
+        return H->o.n;
+      }
+      if (hbHas(H->padded, "not sure;no idea;do not know;dunno;skip;never mind;forget it")) {
+        hbMsg(&H->o, "No worries, well done!");
+        return H->o.n;
+      }
+      return 0;
+    }
+    case HA_HOWWAS: {   // "How was it?"
+      int fb = hbFeedbackKind(H->padded);
+      if (!fb) return 0;
+      CtxPerson* cp = ctxPerson(rid);
+      cp->fb = (uint8_t)fb;
+      cp->fb_trail = (int16_t)((ask_a & 0xFF) - 8);
+      if (cp->fb_trail < 0) cp->fb_trail = -1;
+      switch (fb) {
+        case HFB_LOVED:   hbMsg(&H->o, "Glad you loved it! I'll remember that."); break;
+        case HFB_STEEP:   hbMsg(&H->o, "Steep ones earn the view. I'll go easy on the climbs when I suggest your next walk."); break;
+        case HFB_HARD:    hbMsg(&H->o, "Sounds like a tough one, good effort. I'll suggest gentler walks next time."); break;
+        case HFB_EASY:    hbMsg(&H->o, "An easy one is a fine day out. Ask me for something harder when you're ready."); break;
+        case HFB_CROWDED: hbMsg(&H->o, "Crowds, eh. An early start or a weekday helps next time."); break;
+        case HFB_WET:     hbMsg(&H->o, "Wet and muddy comes with the green. Hope you dried out."); break;
+        case HFB_SHORT:   hbMsg(&H->o, "Short and sweet is a good one too. Ask me for a longer one if you want."); break;
+        default:          hbMsg(&H->o, "Fair enough. Can't win them all."); break;
+      }
+      return H->o.n;
+    }
   }
   return 0;
 }
@@ -3009,6 +3366,15 @@ static HB_NOINLINE int hbGreet(HbCtx* H, const char* text) {
     } else if (gap < 3UL * 3600UL) {
       if (alt) hbMsg(&H->o, "G'day again, %s. What do you need?", name);
       else hbMsg(&H->o, "Back again, %s? How can I help?", name);
+    } else if (gap >= 3UL * 3600UL && cyc != 0 && ctxFindPerson(chatHash(name, (int)strlen(name))) &&
+               ctxFindPerson(chatHash(name, (int)strlen(name)))->fb_trail >= 0 &&
+               (ctxFindPerson(chatHash(name, (int)strlen(name)))->fb == HFB_STEEP || ctxFindPerson(chatHash(name, (int)strlen(name)))->fb == HFB_HARD ||
+                ctxFindPerson(chatHash(name, (int)strlen(name)))->fb == HFB_LOVED)) {
+      CtxPerson* fcp = ctxFindPerson(chatHash(name, (int)strlen(name)));
+      const char* tn = TRAILS[fcp->fb_trail].name;
+      if (fcp->fb == HFB_LOVED) hbMsg(&H->o, "Welcome back, %s. You loved the %s last time. Want something similar?", name, tn);
+      else hbMsg(&H->o, "Welcome back, %s. The %s was a tough one last time. Fancy something gentler?", name, tn);
+      fcp->fb_trail = -1;   // said once
     } else if (P->last_trail >= 0 && cyc == 2) {
       hbMsg(&H->o, "Welcome back, %s. Last time we talked about %s. How did it go?", name, TRAILS[P->last_trail].name);
     } else if (gap < 18UL * 3600UL) {
@@ -3017,6 +3383,18 @@ static HB_NOINLINE int hbGreet(HbCtx* H, const char* text) {
     } else {
       if (alt) hbMsg(&H->o, "Welcome back, %s. It's been a while.", name);
       else hbMsg(&H->o, "Good to see you again, %s. What's the plan?", name);
+    }
+    // now and then ask "How are you?": 1 in 4, once a day, never on a first visit, never right after a quick repeat, and not when
+    // they have a health problem on record (the greeting asks about that) or the reply already ends in a question
+    if (gap >= 600 && c->now_utc != 0 && H->o.n > 0 && ((c->seed >> 6) & 3) == 0) {
+      CtxPerson* cp = ctxPerson(chatHash(name, (int)strlen(name)));
+      uint16_t day = (uint16_t)(c->now_utc / 86400UL + 1);
+      char* last = H->o.out[H->o.n - 1];
+      int ll = (int)strlen(last);
+      if (cp->how_day != day && !ctxHealth(cp) && ll > 0 && last[ll - 1] != '?' && ll + 13 <= H->o.budget) {
+        strcat(last, " How are you?");
+        cp->how_day = day;
+      }
     }
     return H->o.n;
   }
@@ -3080,9 +3458,64 @@ static HB_NOINLINE int hbPlanChat(HbCtx* H) {
 }
 
 // questions about the bot itself ("how are you feeling?", "what LLM are you?", "what can you do?"). 0 = not one.
+static void hbPeopleTimers(const HikeCtx* c, int* people, int* timers) {
+  *people = 0;
+  *timers = 0;
+  for (int i = 0; i < HIKE_PEOPLE; i++) {
+    if (g_hike_people[i].id) (*people)++;
+    if (g_hike_people[i].id && hikeTimerLive(&g_hike_people[i], c->now_utc)) (*timers)++;
+  }
+}
+
+// "good, and you?" / "fine thanks, how about you?": answer the feeling, then answer the question back honestly from the bot's own readings
+static HB_NOINLINE int hbAndYou(HbCtx* H) {
+  const HikeCtx* c = H->c;
+  int nw = hbWordCount(H->norm);
+  if (nw > 8) return 0;
+  bool asks = hbHas(H->padded, "and you;how about you;what about you;and yourself;how about yourself;what about yourself;wbu;hbu;and u;you too;and how are you");
+  if (!asks && H->question && nw <= 5) {   // "good, you?"
+    const char* lw = strrchr(H->norm, ' ');
+    lw = lw ? lw + 1 : H->norm;
+    asks = strcmp(lw, "you") == 0 || strcmp(lw, "yourself") == 0;
+  }
+  if (!asks) return 0;
+  bool pos = hbHas(H->padded, "good;great;fine;well;not bad;pretty good;all good;grand;excellent;happy;ok;okay;alright;beauty;fantastic;wonderful;sweet;cannot complain;no complaints;ripper;doing well");
+  bool neg = hbHas(H->padded, "bad;not good;terrible;awful;rough;tired;exhausted;sick;sore;stressed;busy;not great;meh;so so;down;flat;over it;wrecked");
+  char name[CHAT_NAME_MAX + 8];
+  chatCleanName(c->sender, c->slen, name);
+  CtxPerson* cp = ctxFindPerson(chatHash(name, (int)strlen(name)));
+  bool asked = cp && ctxKindFresh(cp, c->now_utc, g_chat_tick) && cp->last_kind == LK_HOWARE;
+  if (!(pos || neg || asked || nw <= 3)) return 0;
+  int people, timers;
+  hbPeopleTimers(c, &people, &timers);
+  static char mood[4 * (HIKE_PART_MAX + 16)];
+  if (!selfAnswer(&c->self, SELF_MOOD, c->seed, people, timers, remindCount(), mood, sizeof(mood))) return 0;
+  char ack[48];
+  if (neg && !pos) snprintf(ack, sizeof(ack), "Sorry to hear that, %s.", name);
+  else if (pos) snprintf(ack, sizeof(ack), "Glad to hear it, %s.", name);
+  else snprintf(ack, sizeof(ack), "Cheers, %s.", name);
+  if (!strchr(mood, '~') && (int)(strlen(ack) + 1 + strlen(mood)) <= H->o.budget) hbMsg(&H->o, "%s %s", ack, mood);
+  else {
+    hbMsg(&H->o, "%s", ack);
+    hbParts(&H->o, mood);
+  }
+  return H->o.n;
+}
+
 static HB_NOINLINE int hbSelfChat(HbCtx* H) {
   const HikeCtx* c = H->c;
   static char tx[4 * (HIKE_PART_MAX + 16)];
+  {
+    int ay = hbAndYou(H);
+    if (ay > 0) return ay;
+  }
+  {   // the bot's own small life: what it does all day, what it fears ... (before "what can you do", which is about its features)
+    int lt = lifeTopic(H->padded);
+    if (lt >= 0 && lifeAnswer(&c->self, lt, c->seed, tx, sizeof(tx))) {
+      hbParts(&H->o, tx);
+      return H->o.n;
+    }
+  }
   int ab = aboutTopic(H->padded, hbWordCount(H->norm));
   if (ab >= ABOUT_D_TRAILS) {   // a part of what I can do: not if a trail, town or region is named (that is a lookup)
     HbWords* w = hbCopyWords(&H->w, 0);
@@ -3095,11 +3528,8 @@ static HB_NOINLINE int hbSelfChat(HbCtx* H) {
   }
   int st = selfTopic(H->padded);
   if (st != SELF_NONE) {
-    int people = 0, timers = 0;
-    for (int i = 0; i < HIKE_PEOPLE; i++) {
-      if (g_hike_people[i].id) people++;
-      if (g_hike_people[i].id && hikeTimerLive(&g_hike_people[i], c->now_utc)) timers++;
-    }
+    int people, timers;
+    hbPeopleTimers(c, &people, &timers);
     if (selfAnswer(&c->self, st, c->seed, people, timers, remindCount(), tx, sizeof(tx))) {
       hbParts(&H->o, tx);
       return H->o.n;
@@ -3111,7 +3541,7 @@ static HB_NOINLINE int hbSelfChat(HbCtx* H) {
 static HB_NOINLINE int hikebotCore(const HikeCtx* c, const char* text, char out[][BOT_MSG_MAX + 1]) {
   if (!g_hike_ready) {
     memset(g_hike_cyc, 255, sizeof(g_hike_cyc));
-    memset(g_hike_people, 0, sizeof(g_hike_people));
+    memset(g_hike_people, 0, sizeof(HikePerson) * HIKE_PEOPLE);
     g_hike_ready = true;
   }
   static HbCtx H;   // static: keeps the stack small
@@ -3196,6 +3626,13 @@ static HB_NOINLINE int hikebotCore(const HikeCtx* c, const char* text, char out[
       hbHas(H.padded, "track;trail;walk;hike;circuit;loop;climb;summit;peak;falls;lookout;ridge"))
     has_start = true;   // "starting the Barney Peak walk"
   // "I'm starting the Twin Falls walk tomorrow" is a plan for another day: work out the daylight, don't start a timer now
+  // finishing a walk back where it started ("back at the start / the bottom / the top") counts too, after a checkpoint or a timer
+  if (!has_finish && (P->t_start || P->t_mid) &&
+      hbHas(H.padded, "back at the start;back at the bottom;back at the trailhead;back at the top;back to the car;back to the start;back to the bottom;"
+                      "back to the trailhead;back at my car;back at the cars;made it back to the car;made it back to the start;made it back to the bottom;"
+                      "made it back to the top;made it back to the trailhead"))
+    has_finish = true;
+  int ck_dir = (!q_words && !has_start && !has_finish) ? hbCkDir(&H, P->t_start != 0) : -1;   // "I made it to the top", "halfway"
   bool plan_day = false;
   if (has_start && !q_words) {
     HbDay pd;
@@ -3206,7 +3643,7 @@ static HB_NOINLINE int hikebotCore(const HikeCtx* c, const char* text, char out[
   {
     char q[TRAILBOT_QUERY_MAX + 8];
     trailbotNorm(text, q, sizeof(q));
-    bool timer_msg = !q_words && (has_start || has_finish);   // "starting the Mt Barney track now" is a timer, not a lookup
+    bool timer_msg = !q_words && (has_start || has_finish || ck_dir >= 0);   // "starting the Mt Barney track now" is a timer, not a lookup
     bool fix_reply = P->t_start && (P->t_trail == HT_NONE || (P->flags & HP_ASSUMED)) && strncmp(q, "trails", 6) != 0 &&
                      trailbotFindTrail(q) >= 0;   // a trail name answering "Not right? Name the trail": handled below
     int n = (timer_msg || fix_reply) ? -1 : trailbotLookup(text, c->node_name, out);
@@ -3248,13 +3685,14 @@ static HB_NOINLINE int hikebotCore(const HikeCtx* c, const char* text, char out[
   }
   if (has_finish && !q_words) {
     int t = hbPickHike(&H, false, NULL);
-    return hbDoFinish(&H, t);
+    return hbAskFinish(&H, t);   // always asks "Are you finished?" when a timer is running
   }
   if (has_start && !q_words) {
     bool assumed = false;
     int t = hbPickHike(&H, true, &assumed);
     return hbDoStart(&H, t, assumed);
   }
+  if (ck_dir >= 0) return hbCheckpoint(&H, ck_dir);
   // a running timer whose hike was assumed (or not known): a short message naming the right trail, or saying off trail, corrects it
   if (P->t_start && !q_words && (P->t_trail == HT_NONE || (P->flags & HP_ASSUMED)) && hbWordCount(H.norm) <= 7) {
     int nt = HT_NONE;
@@ -3553,7 +3991,7 @@ static const char* hbAnimalIn(const char* s) {
   return NULL;
 }
 
-static HB_NOINLINE int hikebotReply(const HikeCtx* c, const char* text, char out[][BOT_MSG_MAX + 1]) {
+static HB_NOINLINE int hikebotReplyInner(const HikeCtx* c, const char* text, char out[][BOT_MSG_MAX + 1]) {
   c->wiki_q[0] = 0;
   c->wiki_more = false;
   if (c->test_only || c->calc_only) return hikebotCore(c, text, out);
@@ -3656,9 +4094,22 @@ static HB_NOINLINE int hikebotReply(const HikeCtx* c, const char* text, char out
   const CtxFact* f = ctxHealth(p);
   if (f && !p->asked && n > 0 && n < BOT_Q_MAX && ctxIs(norm, "hi;hello;hey;gday;g day;morning;good morning;good afternoon;hi there")) {
     o.n = n;
-    hbMsg(&o, "Last I heard you had %s. How's that going?", f->t);
+    hbMsg(&o, "Last I heard: %s. How's that going?", f->t);
     n = o.n;
     p->asked = 1;
+  }
+  return n;
+}
+
+// the entry point. Remembers what kind of thing the bot said last (a question, a tip, a joke ...), so a short reply to it ("yes", "lol",
+// "why", "good, and you?") is answered to fit. chatbotReply does that for its own replies; every other reply is noted here.
+static HB_NOINLINE int hikebotReply(const HikeCtx* c, const char* text, char out[][BOT_MSG_MAX + 1]) {
+  uint16_t t0 = g_chat_tick;
+  int n = hikebotReplyInner(c, text, out);
+  if (n > 0 && !c->test_only && !c->calc_only && g_chat_tick == t0) {
+    char name[CHAT_NAME_MAX + 8];
+    chatCleanName(c->sender, c->slen, name);
+    chatNoteText(ctxPerson(chatHash(name, (int)strlen(name))), out[n - 1], c->now_utc);
   }
   return n;
 }

@@ -14,7 +14,14 @@
 #define CTX_SURE_S   600UL      // within 10 minutes the last topic is assumed
 #define CTX_ASK_S    86400UL    // up to 24 hours: "Do you mean ...?"
 
+#define CTX_MEM_LEN  56         // a line they said earlier that the chat engine can bring up again
+#define CTX_KIND_S   600UL      // what the bot last said still counts for a short reply within 10 minutes
+
 enum { CTX_NONE = 0, CTX_TRAIL, CTX_WIKI, CTX_SELF, CTX_CALC, CTX_ANIMAL };
+// what the bot said last to this person (so "yes", "no", "lol", "why", "good" can be answered to fit)
+enum { LK_NONE = 0, LK_HOWARE, LK_QOPEN, LK_QYN, LK_JOKE, LK_TIP, LK_STMT, LK_SAFETY };
+// how their last hike went (asked after a confirmed finish)
+enum { HFB_NONE = 0, HFB_LOVED, HFB_OK, HFB_STEEP, HFB_HARD, HFB_EASY, HFB_CROWDED, HFB_WET, HFB_SHORT };
 enum { FACT_NONE = 0, FACT_HEALTH, FACT_LIKE, FACT_OTHER };
 enum { CTXR_SAME = 0, CTXR_REWRITTEN, CTXR_REPLY, CTXR_WIKI_MORE, CTXR_SELF_WHY };
 
@@ -28,6 +35,19 @@ struct CtxPerson {
   char pending[CTX_Q_LEN];                // waiting for !yes / !no
   CtxFact fact[CTX_FACTS];
   uint8_t fact_next;
+  // chat engine state (ChatBot.h): one shared record per person, so chat, greetings and follow-ups all see the same memory
+  uint16_t last_hash, last_tick;          // their last message (repeat check)
+  uint32_t last_ts;                       // UTC seconds of it, 0 = clock not set
+  char mem[CTX_MEM_LEN];                  // a line they said earlier ("your feet hurt"), or ""
+  uint8_t last_kind;                      // LK_*: what the bot said last
+  uint16_t kind_tick;
+  uint32_t kind_ts;
+  uint16_t topics[3];                     // the last few chat topics (rule index + 1, newest first), 0 = none
+  // follow-ups
+  uint8_t fb;                             // HFB_*: how their last hike went
+  int16_t fb_trail;                       // which trail (-1 = not known)
+  uint16_t how_day;                       // day number when "How are you?" was last asked (0 = never)
+  uint8_t greets;                         // greetings answered (0 = first visit)
 };
 static CtxPerson* g_ctx = NULL;   // CTX_PEOPLE entries, in PSRAM
 static int g_ctx_n = 0;
@@ -47,6 +67,12 @@ static CtxPerson* ctxPerson(uint16_t id) {
   memset(old, 0, sizeof(*old));
   old->id = id;
   return old;
+}
+
+static inline CtxPerson* ctxFindPerson(uint16_t id) {   // no new slot is made
+  if (!g_ctx) return NULL;
+  for (int i = 0; i < g_ctx_n; i++) if (g_ctx[i].id == id) return &g_ctx[i];
+  return NULL;
 }
 
 static void ctxSetTopic(CtxPerson* p, int kind, const char* subject, uint32_t now) {
@@ -271,8 +297,18 @@ static bool ctxLearn(CtxPerson* p, const char* s) {
     if (!q || (q != s && q[-1] != ' ')) continue;
     q += strlen(L[i].pre);
     if (!*q || ctxIs(q, "it;that;this;you")) continue;
+    char tail[CTX_FACT_LEN + 24];
+    snprintf(tail, sizeof(tail), "%s", q);
+    static const char* const stops[] = {" but ", " because ", " and ", " so ", " when ", " though ", " except ", " if ", " since "};
+    for (unsigned k = 0; k < sizeof(stops) / sizeof(stops[0]); k++) {   // keep the thought whole: stop where the sentence turns
+      char* c = strstr(tail, stops[k]);
+      if (c) *c = 0;
+    }
+    if (L[i].kind == FACT_OTHER && L[i].as[0] == 'd') { char* sp = strchr(tail, ' '); if (sp) *sp = 0; }   // "my dog rex is great": the name only
+    if (L[i].kind == FACT_OTHER && L[i].as[0] == 'c') { char* sp = strchr(tail, ' '); if (sp) *sp = 0; }
+    if (!tail[0]) continue;
     char f[CTX_FACT_LEN];
-    snprintf(f, sizeof(f), "%s%s", L[i].as, q);
+    snprintf(f, sizeof(f), "%s%.*s", L[i].as, CTX_FACT_LEN - 1 - (int)strlen(L[i].as), tail);
     ctxAddFact(p, L[i].kind, f);
   }
   return false;
@@ -281,4 +317,58 @@ static bool ctxLearn(CtxPerson* p, const char* s) {
 static const CtxFact* ctxHealth(const CtxPerson* p) {
   for (int i = 0; i < CTX_FACTS; i++) if (p->fact[i].kind == FACT_HEALTH) return &p->fact[i];
   return NULL;
+}
+
+// ---- pieces of what the bot knows, for chat replies ---------------------------------------------------------------
+static const CtxFact* ctxFactOf(const CtxPerson* p, int kind) {
+  for (int i = 0; i < CTX_FACTS; i++) if (p->fact[i].kind == kind) return &p->fact[i];
+  return NULL;
+}
+
+// which: 'h' a health fact ("sore knee"), 'l' something they like ("waterfalls"), 'd' a pet ("your dog Rex"),
+// 'p' where they live ("Brisbane"). false = nothing known.
+static bool ctxFactPhrase(const CtxPerson* p, char which, char* out, int cap) {
+  out[0] = 0;
+  if (!p) return false;
+  if (which == 'h') {
+    const CtxFact* f = ctxFactOf(p, FACT_HEALTH);
+    if (!f) return false;
+    snprintf(out, cap, "%s", f->t);
+    return out[0] != 0;
+  }
+  if (which == 'l') {
+    for (int i = 0; i < CTX_FACTS; i++) {
+      if (p->fact[i].kind != FACT_LIKE) continue;
+      const char* t = p->fact[i].t;
+      static const char* const pre[] = {"likes ", "loves ", "enjoys ", "favourite "};
+      for (unsigned k = 0; k < 4; k++) if (strncmp(t, pre[k], strlen(pre[k])) == 0) { t += strlen(pre[k]); break; }
+      if (strncmp(t, "to ", 3) == 0) t += 3;
+      snprintf(out, cap, "%s", t);
+      return out[0] != 0;
+    }
+    return false;
+  }
+  for (int i = 0; i < CTX_FACTS; i++) {
+    if (p->fact[i].kind != FACT_OTHER) continue;
+    const char* t = p->fact[i].t;
+    if (which == 'd' && (strncmp(t, "dog ", 4) == 0 || strncmp(t, "cat ", 4) == 0)) {
+      snprintf(out, cap, "your %.3s %s", t, t + 4);
+      int n = 9;   // "your dog " is 9 characters: capitalise the name
+      if ((int)strlen(out) > n && out[n] >= 'a' && out[n] <= 'z') out[n] = (char)(out[n] - 32);
+      return true;
+    }
+    if (which == 'p' && (strncmp(t, "from ", 5) == 0 || strncmp(t, "lives in ", 9) == 0)) {
+      snprintf(out, cap, "%s", t + (t[0] == 'f' ? 5 : 9));
+      if (out[0] >= 'a' && out[0] <= 'z') out[0] = (char)(out[0] - 32);
+      return out[0] != 0;
+    }
+  }
+  return false;
+}
+
+// is the bot's last reply recent enough to matter for a short answer?
+static inline bool ctxKindFresh(const CtxPerson* p, uint32_t now_utc, uint16_t tick) {
+  if (p->last_kind == LK_NONE) return false;
+  if (now_utc != 0 && p->kind_ts != 0) return now_utc >= p->kind_ts && (now_utc - p->kind_ts) <= CTX_KIND_S;
+  return (uint16_t)(tick - p->kind_tick) <= 6;
 }
