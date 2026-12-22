@@ -159,20 +159,8 @@ struct HikePerson {
   uint8_t t_ckn;              // how many checkpoints so far
 };
 
-// the 50 people live in PSRAM (PsBuf.h, internal RAM if there is no PSRAM), made the first time they are used
+// 50 people stored in static memory
 static HikePerson g_hike_people[HIKE_PEOPLE];
-
-static inline HikePerson* hikePeopleArr() {
-  if (!g_hike_people_p) {
-    g_hike_people_p = (HikePerson*)psBuf(sizeof(HikePerson) * HIKE_PEOPLE);
-    if (!g_hike_people_p) {
-      static HikePerson spare[HIKE_PEOPLE];
-      g_hike_people_p = spare;
-    }
-  }
-  return g_hike_people_p;
-}
-#define g_hike_people (hikePeopleArr())
 static uint16_t g_hike_tick = 0;
 static bool g_hike_ready = false;
 static uint8_t g_hike_cyc[HIKE_TOPIC_COUNT];
