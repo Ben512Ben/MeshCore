@@ -18,7 +18,7 @@
 #define SU_HOP_MAX     20
 
 // what was running: saved to flash on every change, read back by "!setup last". The beacon is never part of it.
-enum { SUF_BOT = 1, SUF_TEST = 2, SUF_CALC = 4, SUF_WIFI = 8, SUF_POLL = 16, SUF_CHANALLOW = 32,
+enum { SUF_BOT = 1, SUF_TEST = 2, SUF_CALC = 4, SUF_POLL = 16, SUF_CHANALLOW = 32,
        SUF_HOPAUTO = 64, SUF_SLEEPAUTO = 128, SUF_ALERTS = 256, SUF_RELAYCH = 512 };
 struct SetupState {
   uint32_t magic;
@@ -31,7 +31,7 @@ struct SetupState {
 };
 #define SU_STATE_MAGIC 0x31505553UL   // "SUP1"
 
-enum { SUI_BOT = 0, SUI_TEST, SUI_CALC, SUI_WIFI, SUI_POLL, SUI_BEACON, SUI_RELAYCH, SUI_RELAY,
+enum { SUI_BOT = 0, SUI_TEST, SUI_CALC, SUI_POLL, SUI_BEACON, SUI_RELAYCH, SUI_RELAY,
        SUI_CHANALLOW, SUI_FILTER, SUI_NAME, SUI_HOP, SUI_SLEEP, SUI_ALERTS, SUI_COUNT };
 
 class SetupHost {
@@ -40,13 +40,12 @@ public:
   virtual void suCmd(const char* cli, char* reply) = 0;   // runs a normal CLI command; an error reply starts with "Err"
   virtual bool suAvailable(int item) = 0;                 // false: not built into this firmware
   virtual int  suSaved(int item, int slot) = 0;           // something already saved / listed (count, or 0 / 1)
-  virtual void suSetWifi(const char* name, const char* pass) = 0;
-  virtual void suSwitch(int item, bool on) = 0;           // items without a CLI switch (WiFi, auto poll)
+  virtual void suSwitch(int item, bool on) = 0;           // items without a CLI switch (auto poll)
   virtual void suShow() = 0;                              // posts what is on and off
   virtual void suRestore() = 0;                           // turns on what was running before the reboot
 };
 
-static const char* const su_title[SUI_COUNT] = { "HikeBot", "test channels", "calculator", "WiFi", "auto poll", "beacon",
+static const char* const su_title[SUI_COUNT] = { "HikeBot", "test channels", "calculator", "auto poll", "beacon",
   "relay channel", "relay commands", "channel allow", "filter channels", "name blocking", "hop blocking", "auto-sleep", "neighbour alerts" };
 
 static bool suWord(const char* a, const char* w) {   // same word, ignoring case
@@ -63,7 +62,7 @@ static bool suWord(const char* a, const char* w) {   // same word, ignoring case
 static bool suItemByName(const char* n, int* first, int* last) {
   static const struct { const char* n; int a, b; } t[] = {
     {"hikebot", SUI_BOT, SUI_BOT}, {"botchan", SUI_BOT, SUI_BOT}, {"test", SUI_TEST, SUI_TEST}, {"testchan", SUI_TEST, SUI_TEST},
-    {"calc", SUI_CALC, SUI_CALC}, {"calcchan", SUI_CALC, SUI_CALC}, {"wifi", SUI_WIFI, SUI_WIFI}, {"poll", SUI_POLL, SUI_POLL},
+    {"calc", SUI_CALC, SUI_CALC}, {"calcchan", SUI_CALC, SUI_CALC}, {"poll", SUI_POLL, SUI_POLL},
     {"beacon", SUI_BEACON, SUI_BEACON}, {"relay", SUI_RELAYCH, SUI_RELAY}, {"relaychan", SUI_RELAYCH, SUI_RELAYCH}, {"chanallow", SUI_CHANALLOW, SUI_CHANALLOW},
     {"filterchan", SUI_FILTER, SUI_FILTER}, {"blockname", SUI_NAME, SUI_NAME}, {"blockhop", SUI_HOP, SUI_HOP},
     {"filters", SUI_CHANALLOW, SUI_HOP}, {"sleep", SUI_SLEEP, SUI_SLEEP}, {"alerts", SUI_ALERTS, SUI_ALERTS} };
@@ -74,14 +73,13 @@ static bool suItemByName(const char* n, int* first, int* last) {
 }
 
 class SetupBot {
-  enum { S_IDLE = 0, S_PROMPT, S_ASK, S_CHANGE, S_VALUE, S_PASS, S_ADD, S_MSG_CHANGE, S_MSG, S_SECS, S_CLEAR, S_LIST, S_ON };
+  enum { S_IDLE = 0, S_PROMPT, S_ASK, S_CHANGE, S_VALUE, S_ADD, S_MSG_CHANGE, S_MSG, S_SECS, S_CLEAR, S_LIST, S_ON };
   struct Pos { uint8_t item, step, slot; };
   SetupHost* h;
   Pos p, hist[SU_HIST];
   int nh, last_item;
   uint32_t last_ms, secs;
   const char* lead;   // put in front of the next question ("Added. ")
-  char ssid[34];
 
   void say(const char* s) { h->suSay(s); }
   void finish() { p.step = S_IDLE; nh = 0; }
@@ -95,20 +93,17 @@ class SetupBot {
       case S_ASK: snprintf(q, sizeof(q), "Set up %s? !yes / !no", t); break;
       case S_CHANGE:
         if (it == SUI_TEST) snprintf(q, sizeof(q), "Test channel %d key is saved. Change it? !yes / !no", p.slot);
-        else if (it == SUI_WIFI) snprintf(q, sizeof(q), "A WiFi network is saved. Change it? !yes / !no");
         else if (it == SUI_BEACON) snprintf(q, sizeof(q), "Beacon channel is saved. Change it? !yes / !no");
         else if (it == SUI_CHANALLOW) snprintf(q, sizeof(q), "An extra allowed channel is set. Change it? !yes / !no");
         else snprintf(q, sizeof(q), "%s key is saved. Change it? !yes / !no", t);
         break;
       case S_VALUE:
         if (it == SUI_TEST) snprintf(q, sizeof(q), "Send test channel %d key: !#name or !key", p.slot);
-        else if (it == SUI_WIFI) snprintf(q, sizeof(q), "Send the WiFi network name, starting with !");
         else if (it == SUI_BEACON) snprintf(q, sizeof(q), "Send beacon channel: !#name or !key");
         else if (it == SUI_RELAYCH) snprintf(q, sizeof(q), "Send relay channel key: !#name or !key (relay commands work only there)");
         else if (it == SUI_CHANALLOW) snprintf(q, sizeof(q), "Extra channel to allow: !#name, !2-char hash, or !none");
         else snprintf(q, sizeof(q), "Send %s key: !#name or !key", t);
         break;
-      case S_PASS: snprintf(q, sizeof(q), "Send the WiFi password, starting with ! (!none if open)"); break;
       case S_ADD: snprintf(q, sizeof(q), "Add test channel %d? !yes / !no", p.slot); break;
       case S_MSG_CHANGE: snprintf(q, sizeof(q), "A beacon message is set. Change it? !yes / !no"); break;
       case S_MSG: snprintf(q, sizeof(q), "Send the beacon message, starting with !"); break;
@@ -122,7 +117,7 @@ class SetupBot {
         break;
       case S_ON:
         if (it == SUI_TEST) snprintf(q, sizeof(q), "Activate test channels? !yes / !no");
-        else if (it == SUI_POLL || it == SUI_SLEEP || it == SUI_ALERTS || it == SUI_WIFI) snprintf(q, sizeof(q), "Turn %s on? !yes / !no", t);
+        else if (it == SUI_POLL || it == SUI_SLEEP || it == SUI_ALERTS) snprintf(q, sizeof(q), "Turn %s on? !yes / !no", t);
         else if (it == SUI_HOP) snprintf(q, sizeof(q), "Turn automatic hop blocking on? !yes / !no");
         else if (it == SUI_RELAYCH) snprintf(q, sizeof(q), "Activate the relay channel? !yes / !no");
         else snprintf(q, sizeof(q), "Activate %s? !yes / !no", t);
@@ -162,7 +157,7 @@ class SetupBot {
   // the first question after "yes, set this item up"
   void enter() {
     int it = p.item;
-    if (it == SUI_BOT || it == SUI_CALC || it == SUI_RELAYCH || it == SUI_WIFI || it == SUI_BEACON || it == SUI_CHANALLOW) go(h->suSaved(it, 0) ? S_CHANGE : S_VALUE, 0);
+    if (it == SUI_BOT || it == SUI_CALC || it == SUI_RELAYCH || it == SUI_BEACON || it == SUI_CHANALLOW) go(h->suSaved(it, 0) ? S_CHANGE : S_VALUE, 0);
     else if (it == SUI_TEST) go(h->suSaved(it, 1) ? S_CHANGE : S_VALUE, 1);
     else if (it == SUI_RELAY || it == SUI_FILTER || it == SUI_NAME || it == SUI_HOP) go(h->suSaved(it, 0) ? S_CLEAR : S_LIST, 0);
     else go(S_ON, 0);
@@ -261,20 +256,10 @@ class SetupBot {
           snprintf(slot_fmt, sizeof(slot_fmt), "testchan set %d %%s", p.slot);
           if (run(slot_fmt, v)) testAfter(p.slot);
         }
-        else if (it == SUI_WIFI) {
-          if (strlen(v) > 32) { say("Err - WiFi name too long (32 characters)"); question(); return; }
-          snprintf(ssid, sizeof(ssid), "%s", v);
-          go(S_PASS, 0);
-        }
         else if (it == SUI_BEACON) { if (run("beacon set %s", v)) go(h->suSaved(it, 1) ? S_MSG_CHANGE : S_MSG, 0); }
         else if (it == SUI_CHANALLOW) {
           if (run(suWord(v, "none") ? "chanallow clear" : "chanallow set %s", v)) go(S_ON, 0);
         }
-        break;
-      case S_PASS:
-        if (strlen(v) > 63) { say("Err - WiFi password too long (63 characters)"); question(); return; }
-        h->suSetWifi(ssid, suWord(v, "none") ? "" : v);
-        go(S_ON, 0);
         break;
       case S_MSG: if (run("beacon send %s", v)) go(S_SECS, 0); break;
       case S_SECS: {
@@ -303,7 +288,7 @@ class SetupBot {
   }
 
 public:
-  SetupBot() : h(NULL), nh(0), last_item(0), last_ms(0), secs(300), lead(NULL) { p.item = 0; p.step = S_IDLE; p.slot = 0; ssid[0] = 0; }
+  SetupBot() : h(NULL), nh(0), last_item(0), last_ms(0), secs(300), lead(NULL) { p.item = 0; p.step = S_IDLE; p.slot = 0; }
   void attach(SetupHost* host) { h = host; }
   bool active() const { return p.step != S_IDLE; }
 
@@ -350,7 +335,7 @@ public:
           if (f == l) enter(); else question();   // you named it: no "set up?" question
           nh = 0;
         }
-        else say("Try !setup, !setup show, !setup last or !setup hikebot, beacon, wifi ...");
+        else say("Try !setup, !setup show, !setup last or !setup hikebot, beacon ...");
         return true;
       }
     }
@@ -374,7 +359,7 @@ public:
       return true;
     }
     if (p.step == S_LIST && suWord(v, "done")) { listDone(); return true; }
-    bool value_step = p.step == S_VALUE || p.step == S_PASS || p.step == S_MSG || p.step == S_SECS || p.step == S_LIST;
+    bool value_step = p.step == S_VALUE || p.step == S_MSG || p.step == S_SECS || p.step == S_LIST;
     if (value_step) { onValue(v); return true; }
     if (p.step == S_CHANGE && suWord(v, "keep")) no = true;
     if (p.step == S_CHANGE && suWord(v, "change")) yes = true;

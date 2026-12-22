@@ -4,9 +4,6 @@
 #include "PollBot.h"    // poll bot: neighbour lists of selected repeaters (pure functions; the radio side is in the "poll bot" section below)
 #include "DriftClock.h"  // the clock the mesh reads: hardware clock + software drift correction (main.cpp passes it in)
 #include "ConvBot.h"    // conversational command bot: sentences to requests (pure functions; the radio side is in the "remote management" section)
-#if defined(ESP32) && defined(WIKI_ENABLED)
-  #include "WikiNet.h"  // WiFi + HTTPS fetch for the hike bot's Wikipedia lookups (ESP32 only, switched on in platformio.ini)
-#endif
 #include <new>
 #include <algorithm>
 #ifdef HELTEC_LORA_V4
@@ -1123,8 +1120,6 @@ MyMesh::MyMesh(mesh::MainBoard &board, mesh::Radio &radio, mesh::MillisecondCloc
   memset(later_note_who, 0, sizeof(later_note_who));
   later_note_n = 0;
   memset(&tfetch, 0, sizeof(tfetch));
-  memset(&wk, 0, sizeof(wk));
-  wk_next_ms = 0;
   cmd_to_all = false;
   beacon_on = false;
   beacon_chan_set = false;
@@ -1136,13 +1131,7 @@ MyMesh::MyMesh(mesh::MainBoard &board, mesh::Radio &radio, mesh::MillisecondCloc
   beacon_next_at = 0;
   beacon_sent = 0;
   beacon_key_len = 0;
-  wk_more = NULL;
-  wk_more_n = 0;
-  memset(wk_choice, 0, sizeof(wk_choice));
   selfh_next_ms = 0;
-  wifi_on = false;
-  wifi_ssid[0] = 0;
-  wifi_pass[0] = 0;
   chan_q_n = 0;
   chan_enq_count = 0;
   reboot_pending = false;
@@ -1243,16 +1232,12 @@ void MyMesh::begin(FILESYSTEM *fs) {
   // TODO: key_store.begin();
   region_map.load(_fs);
   loadChannelKey();   // channel key saved by 'channel set'
-  wk_more = (WkMore*)psBuf(sizeof(WkMore) * 4);   // PSRAM is ready by now (not in the constructor)
-  wk_more_n = wk_more ? 4 : 0;
   loadBeaconChannel();   // beacon channel saved by 'beacon set' (the beacon itself stays off)
   loadBotKey();       // trail bot key saved by 'botchan set' (the bot itself stays off until 'botchan on')
   loadTestKeys();     // test channel keys saved by 'testchan set' (they stay off until 'testchan on')
   loadCalcKey();      // calculator channel key saved by 'calcchan set' (it stays off until 'calcchan on')
   loadRelayKey();     // relay channel key saved by 'relaychan set' (it stays off until 'relaychan on')
   pollLoadKeys();     // the selected poll repeaters (keys and passwords) saved by 'add' / 'remove'
-  wifiSaveLoad(false);   // WiFi name, password and on / off saved by '!wifi'
-  wifi_on = false;       // ... but WiFi starts off after every boot (!setup)
   clockSaveLoad(false);  // the clock's drift correction (ppm) learned earlier
   setup_bot.attach(this);
   suLoadState();         // what was running before this boot ('!setup last')
@@ -2922,18 +2907,6 @@ void MyMesh::handleBotMessage(const char* text, int hops, float snr, int rssi, u
   chatCleanName(text, slen, nm);
   uint16_t who = chatHash(nm, (int)strlen(nm));                     // the same id the bot's memory of people uses
   if (botUserBlocked(who)) return;                                  // this person: one answer per 10 s at most
-  if (wk.on && wk.who == who) return;                               // their Wikipedia lookup is still running
-  if (ch == BOT_CH_BOT) {   // "!more": the next sentences of the article this person asked about
-    const char* mw = body + 1;
-    while (*mw == ' ') mw++;
-    if (lowerc((unsigned char)mw[0]) == 'm' && lowerc((unsigned char)mw[1]) == 'o' && lowerc((unsigned char)mw[2]) == 'r' && lowerc((unsigned char)mw[3]) == 'e' &&
-        (mw[4] == 0 || mw[4] == ' ' || mw[4] == '?' || mw[4] == '!') && wikiMore(who, ch)) return;
-  {
-    const char* d = body + 2;   // "!2": a choice from a "which one?" list
-    while (*d == ' ' || *d == '!') d++;
-    if (d[0] >= '1' && d[0] <= '5' && (d[1] == 0 || d[1] == ' ') && wikiPick(who, ch, d[0] - '0')) return;
-  }
-  }
   if (ch == BOT_CH_RELAY) {   // the relay channel: relay commands ("!ver all": posted on the command channel, answered later) and "!help" only
     const char* rq = body + 1;
     while (*rq == ' ') rq++;
@@ -2962,9 +2935,6 @@ void MyMesh::handleBotMessage(const char* text, int hops, float snr, int rssi, u
   hc.seed = (uint32_t)getRNG()->nextInt(0, 65536);
   hc.test_only = (ch >= BOT_CH_TEST && ch < BOT_CH_CALC);
   hc.calc_only = (ch == BOT_CH_CALC);
-#if defined(ESP32) && defined(WIKI_ENABLED)
-  hc.wiki_ok = ch == BOT_CH_BOT && wifi_on && !sleeping && !wk.on && wikinetConnected() && millisHasNowPassed(wk_next_ms);
-#endif
   if (ch == BOT_CH_BOT) {
     botSelfReadings(&hc.self);                                      // only the bot channel chats; the test and calc channels never need these
     hc.relay = NULL;                                                // relay commands work on the relay channel only, so the bot channel never lists them
@@ -2973,8 +2943,6 @@ void MyMesh::handleBotMessage(const char* text, int hops, float snr, int rssi, u
   // the reply is written straight after the messages already waiting; there is always room for BOT_Q_MAX more while
   // fewer than BOT_ANS_MAX answers wait (an answer is never longer than BOT_Q_MAX messages)
   int n = hikebotReply(&hc, body + 1, bot_q + bot_q_n);
-  if (hc.wiki_more && wikiMore(who, ch)) return;
-  if (hc.wants_wiki && wikiStart(who, ch, hc.wiki_term, n > 0 ? n : 0, hc.wiki_q)) return;   // the answer (or the reply written above) follows in wikiService()
   if (n <= 0) return;
   if (n > BOT_Q_MAX) n = BOT_Q_MAX;
   botCommit(ch, who, n, true);
@@ -5975,259 +5943,6 @@ bool MyMesh::clockCommand(const char* args) {
   return true;
 }
 
-// ---------------------- WiFi and Wikipedia for the hike bot ----------------------
-// The hike bot answers from its own data first. Only a general question it has nothing for ("where is Spain?") goes to Wikipedia, and
-// only in the bot channel, only while WiFi is connected. The normal hike bot reply is held meanwhile and used when there is no
-// answer (no connection, 8 seconds up, nothing found, an unsuitable subject), so nothing is ever said about the lookup.
-static int wikiBudget(const char* node) {
-  int prefix = (int)strlen(node) + 2;
-  if (prefix > 39) prefix = 39;
-  return BOT_MSG_MAX - prefix;
-}
-
-void MyMesh::wifiSaveLoad(bool save) {
-#if defined(ESP32) && defined(WIKI_ENABLED)
-  if (_fs == NULL) return;
-  if (save) {
-    File f = _fs->open(WIFI_FILE, "w", true);
-    if (f) {
-      f.print(wifi_ssid);
-      f.print("\n");
-      f.print(wifi_pass);
-      f.print("\n");
-      f.print(wifi_on ? "on" : "off");
-      f.print("\n");
-      f.close();
-    }
-    return;
-  }
-  if (!_fs->exists(WIFI_FILE)) return;
-  File f = _fs->open(WIFI_FILE);
-  if (!f) return;
-  char buf[160];
-  int n = f.read((uint8_t*)buf, sizeof(buf) - 1);
-  f.close();
-  if (n <= 0) return;
-  buf[n] = 0;
-  char* l1 = buf;
-  char* l2 = strchr(l1, '\n');
-  if (!l2) return;
-  *l2++ = 0;
-  char* l3 = strchr(l2, '\n');
-  if (!l3) return;
-  *l3++ = 0;
-  char* e = strchr(l3, '\n');
-  if (e) *e = 0;
-  snprintf(wifi_ssid, sizeof(wifi_ssid), "%s", l1);
-  snprintf(wifi_pass, sizeof(wifi_pass), "%s", l2);
-  wifi_on = strcmp(l3, "on") == 0;
-#else
-  (void)save;
-#endif
-}
-
-// "!wifi <name> <password>" (sets the network and switches WiFi on, replacing any earlier one), "!wifi on", "!wifi off", "!wifi status"
-bool MyMesh::wifiCommand(const char* args) {
-#if defined(ESP32) && defined(WIKI_ENABLED)
-  while (*args == ' ') args++;
-  char msg[CHAN_MSG_MAX + 1];
-  if (*args == 0 || strcmp(args, "status") == 0) {
-    if (wifi_ssid[0] == 0) snprintf(msg, sizeof(msg), "WiFi: no network set. !wifi <name> <password>");
-    else snprintf(msg, sizeof(msg), "WiFi %s, network %s, %s", wifi_on ? "on" : "off", wifi_ssid, (wifi_on && wikinetConnected()) ? "connected" : "not connected");
-    chanEnqueueSoon(msg);
-    return true;
-  }
-  if (strcmp(args, "on") == 0 || strcmp(args, "off") == 0) {
-    if (wifi_ssid[0] == 0) {
-      chanEnqueueSoon("WiFi: no network set. !wifi <name> <password>");
-      return true;
-    }
-    wifi_on = strcmp(args, "on") == 0;
-    wifiSaveLoad(true);
-    chanEnqueueSoon(wifi_on ? "WiFi on" : "WiFi off");
-    return true;
-  }
-  char name[34];
-  int nl = 0;
-  while (args[nl] && args[nl] != ' ' && nl < 32) { name[nl] = args[nl]; nl++; }
-  name[nl] = 0;
-  if (args[nl] != ' ' && args[nl] != 0) {
-    chanEnqueueSoon("Err - WiFi name too long (32 characters)");
-    return true;
-  }
-  const char* pw = args + nl;
-  while (*pw == ' ') pw++;
-  char pass[66];
-  snprintf(pass, sizeof(pass), "%s", pw);
-  int pl = (int)strlen(pass);
-  while (pl > 0 && pass[pl - 1] == ' ') pass[--pl] = 0;
-  if (pl > 63) {
-    chanEnqueueSoon("Err - WiFi password too long (63 characters)");
-    return true;
-  }
-  snprintf(wifi_ssid, sizeof(wifi_ssid), "%s", name);
-  snprintf(wifi_pass, sizeof(wifi_pass), "%s", pass);
-  wifi_on = true;
-  wifiSaveLoad(true);
-  snprintf(msg, sizeof(msg), "WiFi network set to %s and switched on", name);
-  chanEnqueueSoon(msg);
-  return true;
-#else
-  (void)args;
-  chanEnqueueSoon("WiFi isn't built into this firmware");
-  return true;
-#endif
-}
-
-// post the next piece of an article: up to 2 messages, ending with (Wiki). Returns how many were queued.
-static int wikiBatch(char (*dst)[BOT_MSG_MAX + 1], const char* text, int* pos, int budget) {
-  int n = 0;
-  for (int i = 0; i < 2 && n < BOT_Q_MAX; i++) {
-    char buf[BOT_MSG_MAX + 1];
-    int l = wkTake(text, pos, budget, buf, sizeof(buf));
-    if (l == 0) break;
-    memcpy(dst[n], buf, (size_t)l + 1);
-    n++;
-  }
-  return n;
-}
-
-// a lookup is wanted: hold the normal reply (the n messages already written at bot_q + bot_q_n) and ask. False = no lookup (the
-// caller sends the normal reply as before).
-bool MyMesh::wikiStart(uint16_t who, uint8_t ch, const char* term, int fb_n, const char* question, int mode) {
-#if defined(ESP32) && defined(WIKI_ENABLED)
-  if (ch != BOT_CH_BOT || !wifi_on || sleeping || wk.on || !wikinetConnected() || (mode == 0 && !millisHasNowPassed(wk_next_ms))) return false;
-  if (fb_n < 0) fb_n = 0;
-  if (fb_n > BOT_Q_MAX) fb_n = BOT_Q_MAX;
-  if (!wikinetStart(term, mode)) return false;
-  memset(&wk, 0, sizeof(wk));
-  wk.on = 1;
-  wk.mode = (uint8_t)mode;
-  snprintf(wk.q, sizeof(wk.q), "%s", question);
-  wk.who = who;
-  wk.ch = ch;
-  snprintf(wk.term, sizeof(wk.term), "%s", term);
-  wk.fb_n = (uint8_t)fb_n;
-  for (int i = 0; i < fb_n; i++) memcpy(wk.fb[i], bot_q[bot_q_n + i], BOT_MSG_MAX + 1);
-  wk.deadline_ms = futureMillis(8000UL);
-  wk_next_ms = futureMillis(5000UL);   // one lookup every 5 seconds at most
-  return true;
-#else
-  (void)who; (void)ch; (void)term; (void)fb_n;
-  return false;
-#endif
-}
-
-void MyMesh::wikiService() {
-#if defined(ESP32) && defined(WIKI_ENABLED)
-  wikinetService(!sleeping, wifi_on, wifi_ssid, wifi_pass);
-  if (!wk.on) return;
-  const char* json = NULL;
-  int r = wikinetResult(&json);
-  bool timeout = millisHasNowPassed(wk.deadline_ms);
-  if (r == 0 && !timeout) return;
-  if (bot_ans_n >= BOT_ANS_MAX) { wk.on = 0; return; }   // no room to answer: dropped, like any request when the queue is full
-  int n = 0;
-  int budget = wikiBudget(_prefs.node_name);
-  if (r == 1 && json != NULL && !timeout && wk.mode == 1) {   // the titles for "which one?"
-    static char titles[WK_CHOICES][WK_TITLE_MAX + 1];
-    int count = wkTitles(json, wk.term, titles);
-    if (count > 0) {
-      WkChoice* c = &wk_choice[0];
-      for (int i = 0; i < 4; i++) {
-        if (wk_choice[i].who == wk.who || wk_choice[i].who == 0) { c = &wk_choice[i]; break; }
-        if ((long)(wk_choice[i].expires_ms - c->expires_ms) < 0) c = &wk_choice[i];
-      }
-      c->who = wk.who;
-      c->n = (uint8_t)count;
-      c->expires_ms = futureMillis(600000UL);
-      snprintf(c->q, sizeof(c->q), "%s", wk.q);
-      memcpy(c->title, titles, sizeof(titles));
-      int room = budget > BOT_MSG_MAX ? BOT_MSG_MAX : budget;
-      int len = snprintf(bot_q[bot_q_n], BOT_MSG_MAX + 1, "Which one? Send !1 to !%d.", count);
-      n = 1;
-      for (int i = 0; i < count; i++) {
-        char item[WK_TITLE_MAX + 8];
-        snprintf(item, sizeof(item), "%d) %s", i + 1, titles[i]);
-        if (len + 1 + (int)strlen(item) > room && n < BOT_Q_MAX) { n++; len = 0; }
-        char* dst = bot_q[bot_q_n + n - 1];
-        len += snprintf(dst + len, BOT_MSG_MAX + 1 - len, "%s%s", len ? " " : "", item);
-        if (len > BOT_MSG_MAX) len = BOT_MSG_MAX;
-      }
-    }
-  } else if (r == 1 && json != NULL && !timeout) {
-    char title[WK_TITLE_MAX + 1];
-    static char* text = NULL;
-    if (!text) text = (char*)psBuf(WK_TEXT_MAX + 1);
-    int qt = wkQType(wk.q);
-    int pr = text ? wkParse(json, wk.term, title, sizeof(title), text, WK_TEXT_MAX + 1, qt == WQ_WHEN, wk.mode == 2) : WK_BAD;
-    if (pr == WK_OK && wk_more_n && wkBestFirst(text, qt, wk.q)) {
-      WkMore* m = NULL;
-      for (int i = 0; i < wk_more_n; i++) if (wk_more[i].who == wk.who) { m = &wk_more[i]; break; }
-      if (m == NULL) {
-        m = &wk_more[0];
-        for (int i = 0; i < wk_more_n; i++) {
-          if (wk_more[i].who == 0) { m = &wk_more[i]; break; }
-          if ((long)(wk_more[i].stamp - m->stamp) < 0) m = &wk_more[i];
-        }
-      }
-      m->who = wk.who;
-      m->stamp = millis();
-      m->pos = 0;
-      snprintf(m->text, sizeof(m->text), "%s", text);
-      n = wikiBatch(&bot_q[bot_q_n], m->text, &m->pos, budget);
-      CtxPerson* cp = ctxPerson(wk.who);
-      if (cp->kind == CTX_WIKI) snprintf(cp->subject, sizeof(cp->subject), "%.*s", CTX_NAME_LEN - 1, title);
-    } else if (pr == WK_DISAMBIG && wikinetStart(wk.term, 1)) {
-      wk.mode = 1;   // a second request for the choices
-      wk.deadline_ms = futureMillis(8000UL);
-      return;
-    }
-  }
-  if (n == 0) {   // '!more' says nothing about an article that was not used
-    for (int i = 0; i < wk_more_n; i++) if (wk_more[i].who == wk.who) wk_more[i].who = 0;
-  }
-  if (n == 0) {   // no answer: the normal hike bot reply
-    for (int i = 0; i < wk.fb_n; i++) memcpy(bot_q[bot_q_n + i], wk.fb[i], BOT_MSG_MAX + 1);
-    n = wk.fb_n;
-  }
-  uint16_t who = wk.who;
-  uint8_t ch = wk.ch;
-  wk.on = 0;
-  if (n <= 0) return;
-  if (bot_q_n + n > BOT_FIFO_MAX) return;
-  botCommit(ch, who, n, true);
-  bot_replies++;
-#endif
-}
-
-// "!2" after "which one?"
-bool MyMesh::wikiPick(uint16_t who, uint8_t ch, int num) {
-  for (int i = 0; i < 4; i++) {
-    WkChoice* c = &wk_choice[i];
-    if (c->who != who || num < 1 || num > c->n) continue;
-    if (millisHasNowPassed(c->expires_ms)) { c->who = 0; return false; }
-    if (!wikiStart(who, ch, c->title[num - 1], 0, c->q, 2)) return false;
-    c->who = 0;
-    return true;
-  }
-  return false;
-}
-
-// '!more' in the hike channel: the next sentences of the article this person asked about
-bool MyMesh::wikiMore(uint16_t who, uint8_t ch) {
-  for (int i = 0; i < wk_more_n; i++) {
-    WkMore* m = &wk_more[i];
-    if (m->who != who) continue;
-    int n = wikiBatch(&bot_q[bot_q_n], m->text, &m->pos, wikiBudget(_prefs.node_name));
-    if (n <= 0) { m->who = 0; return false; }
-    botCommit(ch, who, n, true);
-    bot_replies++;
-    return true;
-  }
-  return false;
-}
-
 void MyMesh::cmdbotHear(const char* text, uint32_t ts) {
   {   // chat setup ("!setup", and the answers while it is asking): before everything else that reads "!" messages
     const char* b = strstr(text, ": ");
@@ -6277,7 +5992,7 @@ void MyMesh::cmdbotHear(const char* text, uint32_t ts) {
       }
     }
   }
-  {   // "!add Tuna pw", "!remove Tuna", "!snr 2f1e all", "!repeaters all", "!stale", "!auto on", "!polled neighbours Tuna", "!poll Tuna", "!wifi ..."
+  {   // "!add Tuna pw", "!remove Tuna", "!snr 2f1e all", "!repeaters all", "!stale", "!auto on", "!polled neighbours Tuna", "!poll Tuna"
       // and the sentences and CLI commands for added repeaters: for the poll bot (a trail bot with polling on), not for the ledger bot
     const char* b = strstr(text, ": ");
     if (b != NULL && pollEnabled()) {
@@ -6344,9 +6059,6 @@ void MyMesh::cmdbotHear(const char* text, uint32_t ts) {
           }
         } else if (word_ok && (strcmp(w, "repeaters") == 0 || strcmp(w, "stale") == 0 || (strcmp(w, "auto") == 0 && *rest))) {
           pollChannelCommand(args);
-          handled = true;
-        } else if (word_ok && strcmp(w, "wifi") == 0) {
-          wifiCommand(rest);
           handled = true;
         } else if (word_ok && strcmp(w, "clock") == 0 && (*rest == 0 || strcmp(r1, "drift") == 0 || strcmp(r1, "status") == 0 || strcmp(r1, "reset") == 0)) {
           clockCommand(rest);   // ("!clock Tuna" is the CLI command for that repeater: not here)
@@ -8336,7 +8048,6 @@ void MyMesh::loop() {
   if (!sleeping) convService();   // conversation bot: retries asked for later, a trailbot repeater's answer
   beaconService();                // Beacon Mode (only sends while the radio is awake)
   selfSample();
-  wikiService();                  // hike bot: Wikipedia answers (and WiFi, which is switched off while the radio sleeps)
   if (!sleeping) sleepOffService();   // '!sleep cycle off <name>': send it when that repeater is awake
 
   // A packet leaves the send queue when its transmission STARTS, and the transmission takes seconds.
@@ -8474,7 +8185,7 @@ static uint32_t suHashState(const SetupState& s) {
 void MyMesh::suCapture(SetupState& s) {
   memset(&s, 0, sizeof(s));
   s.magic = SU_STATE_MAGIC;
-  s.flags = (bot_on ? SUF_BOT : 0) | (test_on ? SUF_TEST : 0) | (calc_on ? SUF_CALC : 0) | (relay_on ? SUF_RELAYCH : 0) | (wifi_on ? SUF_WIFI : 0) |
+  s.flags = (bot_on ? SUF_BOT : 0) | (test_on ? SUF_TEST : 0) | (calc_on ? SUF_CALC : 0) | (relay_on ? SUF_RELAYCH : 0) |
             (poll_auto ? SUF_POLL : 0) | (chanallow_on ? SUF_CHANALLOW : 0) | (blockhop_auto_enabled ? SUF_HOPAUTO : 0) |
             (sleep_auto_enabled ? SUF_SLEEPAUTO : 0) | (neighbor_alert_enabled ? SUF_ALERTS : 0);
   if (chanallow_extra_set) { s.allow_set = 1; s.allow_hash = chanallow_extra_hash; }
@@ -8547,12 +8258,8 @@ void MyMesh::suCmd(const char* cli, char* reply) {
 }
 
 bool MyMesh::suAvailable(int item) {
-#if defined(ESP32) && defined(WIKI_ENABLED)
   (void)item;
   return true;
-#else
-  return item != SUI_WIFI;
-#endif
 }
 
 int MyMesh::suSaved(int item, int slot) {
@@ -8562,7 +8269,6 @@ int MyMesh::suSaved(int item, int slot) {
     case SUI_TEST: return slot >= 1 && slot <= TEST_CH_MAX && test_slot_set[slot - 1];
     case SUI_CALC: return calc_key_set;
     case SUI_RELAYCH: return relay_key_set;
-    case SUI_WIFI: return wifi_ssid[0] != 0;
     case SUI_BEACON: return slot == 1 ? beacon_msg[0] != 0 : beacon_chan_set;
     case SUI_RELAY: return relay_n;
     case SUI_CHANALLOW: return chanallow_extra_set;
@@ -8573,17 +8279,8 @@ int MyMesh::suSaved(int item, int slot) {
   return 0;
 }
 
-void MyMesh::suSetWifi(const char* name, const char* pass) {
-  snprintf(wifi_ssid, sizeof(wifi_ssid), "%s", name);
-  snprintf(wifi_pass, sizeof(wifi_pass), "%s", pass);
-  wifiSaveLoad(true);
-}
-
 void MyMesh::suSwitch(int item, bool on) {
-  if (item == SUI_WIFI) {
-    wifi_on = on && wifi_ssid[0] != 0;
-    wifiSaveLoad(true);
-  } else if (item == SUI_POLL) {
+  if (item == SUI_POLL) {
     poll_auto = on;
     if (on && !pollEnabled()) chanEnqueueSoon("Note: polling also needs the HikeBot key");
   }
@@ -8591,7 +8288,7 @@ void MyMesh::suSwitch(int item, bool on) {
 
 void MyMesh::suShow() {
   const struct { const char* n; bool on; } t[] = {
-    {"HikeBot", bot_on}, {"test", test_on}, {"calc", calc_on}, {"relaych", relay_on}, {"WiFi", wifi_on}, {"poll", poll_auto}, {"beacon", beacon_on},
+    {"HikeBot", bot_on}, {"test", test_on}, {"calc", calc_on}, {"relaych", relay_on}, {"poll", poll_auto}, {"beacon", beacon_on},
     {"allow", chanallow_on}, {"hop-auto", blockhop_auto_enabled}, {"sleep", sleep_auto_enabled}, {"alerts", neighbor_alert_enabled} };
   char on[SU_MSG_MAX + 1] = "On:", off[SU_MSG_MAX + 1] = "Off:";
   for (size_t i = 0; i < sizeof(t) / sizeof(t[0]); i++) {
@@ -8619,7 +8316,6 @@ void MyMesh::suRestore() {
   if ((s.flags & SUF_TEST) && testCount() > 0) test_on = true;
   if ((s.flags & SUF_CALC) && calc_key_set) calc_on = true;
   if ((s.flags & SUF_RELAYCH) && relay_key_set) relay_on = true;
-  if ((s.flags & SUF_WIFI) && wifi_ssid[0]) { wifi_on = true; wifiSaveLoad(true); }
   if (s.flags & SUF_POLL) poll_auto = true;
   if (s.flags & SUF_HOPAUTO) blockhop_auto_enabled = true;
   if (s.flags & SUF_SLEEPAUTO) sleep_auto_enabled = true;

@@ -41,7 +41,6 @@
 #include "RemoteCli.h"    // remote management of added (standard firmware) repeaters: command classes, paging, time words (pure functions)
 #include "ConvTypes.h"    // the conversational command bot: the request structure (the engine itself, ConvBot.h, is only in MyMesh.cpp)
 #include "ClockGuard.h"    // keeps the bot's clock honest: drift correction, what a reference tells us, the relay guard (pure functions)
-#include "WikiBot.h"      // Wikipedia lookups for the hike bot (pure functions); the network part is WikiNet.h, only in MyMesh.cpp
 struct HikeSelf;          // SelfBot.h: the repeater's own readings, for questions put to the trail bot about itself
 
 #ifdef WITH_BRIDGE
@@ -106,7 +105,6 @@ struct NeighbourInfo {
 
 #define POLL_KEYS_FILE "/poll_keys"   // poll bot: the public keys and passwords of the selected repeaters (PollBot.h pollKeysPack)
 #define CLOCK_FILE     "/clock"       // the clock's drift correction (ppm) and whether it has been learned
-#define WIFI_FILE      "/wifi"        // WiFi name, password and on / off (the Wikipedia lookup for the hike bot)
 #define CB_NAME_MAX_H  31             // (the same as CB_NAME_MAX in CmdBot.h, which only MyMesh.cpp includes)
 #define BOT_KEY_FILE "/bot_key"   // trail bot channel key (item 32), same layout as /chan_key
 #define TEST_KEY_FILE "/test_key" // #test channel keys ('testchan'): TEST_CH_MAX records of 33 bytes, same layout as /chan_key
@@ -362,40 +360,6 @@ class MyMesh : public mesh::Mesh, public CommonCLICallbacks, public SetupHost {
     unsigned long deadline_ms;
   };
   TrailFetch tfetch;
-  // Wikipedia for the hike bot (WikiBot.h, WikiNet.h): only on the bot channel, only with a connection, after the hike bot had nothing
-  struct WikiReq {
-    uint8_t mode;               // 0 search, 1 list of choices, 2 a chosen title
-    char q[160];                // the question, to pick the answering sentence
-    uint8_t on;
-    uint16_t who;
-    uint8_t ch;
-    char term[WK_TERM_MAX + 1];
-    unsigned long deadline_ms;
-    char fb[BOT_Q_MAX][BOT_MSG_MAX + 1];   // the normal hike bot reply, used when there is no answer
-    uint8_t fb_n;
-  };
-  WikiReq wk;
-  unsigned long wk_next_ms;    // one lookup every 5 seconds at most
-  struct WkMore {              // the rest of an article introduction, for '!more' in the hike channel (per person)
-    uint16_t who;
-    unsigned long stamp;
-    int pos;
-    char text[WK_TEXT_MAX + 1];
-  };
-  WkMore* wk_more;              // 4 entries, in PSRAM
-  int wk_more_n;                // 4, or 0 if there was no memory
-  struct WkChoice {             // open "which one?" lists, answered with !1 to !5 (10 minutes)
-    uint16_t who;
-    uint8_t n;
-    unsigned long expires_ms;
-    char q[160];
-    char title[WK_CHOICES][WK_TITLE_MAX + 1];
-  };
-  WkChoice wk_choice[4];
-  bool wikiPick(uint16_t who, uint8_t ch, int num);
-  bool wifi_on;                // '!wifi on|off' (kept in flash with the name and password)
-  char wifi_ssid[33];
-  char wifi_pass[65];
 
 
   // ---- the clock guard (ClockGuard.h): your messages correct the bot's clock; relays need a recent check ----
@@ -464,7 +428,6 @@ class MyMesh : public mesh::Mesh, public CommonCLICallbacks, public SetupHost {
   void suCmd(const char* cli, char* reply) override;
   bool suAvailable(int item) override;
   int  suSaved(int item, int slot) override;
-  void suSetWifi(const char* name, const char* pass) override;
   void suSwitch(int item, bool on) override;
   void suShow() override;
   void suRestore() override;
@@ -613,13 +576,8 @@ class MyMesh : public mesh::Mesh, public CommonCLICallbacks, public SetupHost {
   void convAskFailed(uint16_t who, const char* name, bool no_reply, bool allow_retry = true);
   void convService();
   void convScheduleLater(uint16_t who, const CvIntent& in);
-  void wikiService();
-  bool wikiStart(uint16_t who, uint8_t ch, const char* term, int fb_n, const char* question = "", int mode = 0);
-  bool wikiMore(uint16_t who, uint8_t ch);
   unsigned long selfh_next_ms;  // hourly sample for the self questions
   void selfSample();
-  bool wifiCommand(const char* args);
-  void wifiSaveLoad(bool save);
   void clockFix(const char* text, uint32_t ts);
   void clockApply(int r, uint32_t set_to, int32_t dp, uint32_t now, int32_t err);
   void clockGuardNote(bool catching_up, uint32_t age);
@@ -807,7 +765,7 @@ public:
   // true while timed channel work is waiting (ESP32 only): the main loop must not light-sleep for up to 30 s then
   bool needsFastLoop() const {
 #if defined(ESP32)
-    return sleep_pending || ((chan_q_n > 0 || bot_q_n > 0 || relay_active || poll_cur >= 0 || wk.on || tfetch.on) && !sleeping)
+    return sleep_pending || ((chan_q_n > 0 || bot_q_n > 0 || relay_active || poll_cur >= 0 || tfetch.on) && !sleeping)
            || (beacon_on && !sleeping && millisHasNowPassed(beacon_next_at - 35000UL));   // a beacon is due within 35 s
 #else
     return false;

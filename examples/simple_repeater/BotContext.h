@@ -17,13 +17,13 @@
 #define CTX_MEM_LEN  56         // a line they said earlier that the chat engine can bring up again
 #define CTX_KIND_S   600UL      // what the bot last said still counts for a short reply within 10 minutes
 
-enum { CTX_NONE = 0, CTX_TRAIL, CTX_WIKI, CTX_SELF, CTX_CALC, CTX_ANIMAL };
+enum { CTX_NONE = 0, CTX_TRAIL, CTX_SELF, CTX_CALC, CTX_ANIMAL };
 // what the bot said last to this person (so "yes", "no", "lol", "why", "good" can be answered to fit)
 enum { LK_NONE = 0, LK_HOWARE, LK_QOPEN, LK_QYN, LK_JOKE, LK_TIP, LK_STMT, LK_SAFETY };
 // how their last hike went (asked after a confirmed finish)
 enum { HFB_NONE = 0, HFB_LOVED, HFB_OK, HFB_STEEP, HFB_HARD, HFB_EASY, HFB_CROWDED, HFB_WET, HFB_SHORT };
 enum { FACT_NONE = 0, FACT_HEALTH, FACT_LIKE, FACT_OTHER };
-enum { CTXR_SAME = 0, CTXR_REWRITTEN, CTXR_REPLY, CTXR_WIKI_MORE, CTXR_SELF_WHY };
+enum { CTXR_SAME = 0, CTXR_REWRITTEN, CTXR_REPLY, CTXR_SELF_WHY };
 
 struct CtxFact { uint8_t kind; char t[CTX_FACT_LEN]; };
 struct CtxPerson {
@@ -124,7 +124,7 @@ static void ctxLower(const char* in, char* out, int cap) {
 }
 
 // "how tall is it" -> "how tall is mount everest". 0 = the message does not refer back.
-static bool ctxPronoun(const char* s, const char* subj, int kind, char* out, int cap) {
+static bool ctxPronoun(const char* s, const char* subj, char* out, int cap) {
   static const char* const starts =
     "how tall;how high;how old;how big;how long is;how long does;how far;how steep;how hard;how deep;how wide;how heavy;how fast is;"
     "where is;where was;when was;when did;who is;who was;who invented;who discovered;who built;who wrote;who painted;what is it;"
@@ -132,9 +132,8 @@ static bool ctxPronoun(const char* s, const char* subj, int kind, char* out, int
     "what is the population;what is the height";
   if (!ctxAny(s, starts)) return false;
   if (ctxAny(s, "what time is it;how long until;is it going;how is it going")) return false;
-  static const char* const pro[] = {"that one", "it", "there", "he", "she", "they"};
-  for (int i = 0; i < 6; i++) {
-    if (i >= 3 && kind != CTX_WIKI) break;
+  static const char* const pro[] = {"that one", "it", "there"};
+  for (int i = 0; i < 3; i++) {
     if (ctxReplace(s, pro[i], subj, out, cap)) return true;
   }
   return false;
@@ -170,7 +169,7 @@ static bool ctxShort(const CtxPerson* p, const char* s, char* out, int cap) {
     snprintf(out, cap, "%s %s", q, x);
     return true;
   }
-  if ((p->kind == CTX_WIKI || p->kind == CTX_TRAIL) && p->last_q[0]) {   // same question about something else
+  if (p->kind == CTX_TRAIL && p->last_q[0]) {   // same question about something else
     char sub[CTX_NAME_LEN];
     ctxLower(p->subject, sub, sizeof(sub));
     return ctxReplace(p->last_q, sub, x, out, cap);
@@ -201,13 +200,11 @@ static int ctxResolve(CtxPerson* p, const char* s, uint32_t now, char* out, int 
   if (ctxIs(s, "why;why is that;why so;how come")) {
     refers = true;
     if (p->kind == CTX_SELF) res = CTXR_SELF_WHY;
-    else if (p->kind == CTX_WIKI) res = CTXR_WIKI_MORE;
   } else if (ctxIs(s, "tell me more;go on;what else about it")) {
     refers = true;
-    if (p->kind == CTX_WIKI) res = CTXR_WIKI_MORE;
-    else if (p->kind == CTX_TRAIL || p->kind == CTX_ANIMAL) { snprintf(t, sizeof(t), "tell me about %s", p->subject); res = CTXR_REWRITTEN; }
+    if (p->kind == CTX_TRAIL || p->kind == CTX_ANIMAL) { snprintf(t, sizeof(t), "tell me about %s", p->subject); res = CTXR_REWRITTEN; }
     else if (p->kind == CTX_SELF) res = CTXR_SELF_WHY;
-  } else if ((p->kind == CTX_TRAIL || p->kind == CTX_WIKI || p->kind == CTX_ANIMAL) && ctxPronoun(s, p->subject, p->kind, t, sizeof(t))) {
+  } else if ((p->kind == CTX_TRAIL || p->kind == CTX_ANIMAL) && ctxPronoun(s, p->subject, t, sizeof(t))) {
     refers = true;
     res = CTXR_REWRITTEN;
     if (p->alt_kind != CTX_NONE && now - p->topic_at <= CTX_SURE_S) {

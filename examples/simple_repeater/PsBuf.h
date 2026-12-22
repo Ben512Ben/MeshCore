@@ -1,5 +1,5 @@
 #pragma once
-// PsBuf.h - large buffers live in PSRAM (Heltec V4), to leave the internal SRAM for WiFi and the radio.
+// PsBuf.h - large buffers live in PSRAM (Heltec V4), to leave the internal SRAM for the radio.
 // Allocated once, on first use, and never freed. Falls back to internal RAM if PSRAM is not there.
 // Returns zeroed memory, or NULL when there is none: callers must check.
 #include <stdlib.h>

@@ -31,7 +31,6 @@
  */
 
 #include "BotContext.h"
-#include "WikiBot.h"   // general questions the hike bot has no answer for can go to Wikipedia (pure functions; the lookup itself is in MyMesh.cpp)
 #include <stdio.h>
 #include <stdint.h>
 #include <string.h>
@@ -87,11 +86,6 @@ struct HikeCtx {
   HikeSelf self;        // the repeater's own readings (battery, neighbours ...), for questions about the bot itself (SelfBot.h)
   const HikeRelayCmd* relay;   // the relay commands switched on right now, or NULL
   int relay_n;
-  bool wiki_ok;         // the host can look things up on Wikipedia right now (connected, bot channel, not busy)
-  mutable bool wants_wiki;      // OUT: nothing in the bot answered a general question: the host may ask Wikipedia (the chat reply is still written, as the fallback)
-  mutable char wiki_term[WK_TERM_MAX + 1];   // OUT: what to look up
-  mutable char wiki_q[160];      // OUT: the question, after follow-ups are filled in
-  mutable bool wiki_more;        // OUT: "tell me more" about the last article
 };
 
 // ---------------------------------------------------------------------------------------------------------------
@@ -3977,9 +3971,7 @@ static HB_NOINLINE int hikebotCore(const HikeCtx* c, const char* text, char out[
   // 13. lighter topics (what can you do, help)
   if (hbTopic(&H, 0, 59)) return H.o.n;
 
-  // 14. chat. A general question ("where is Spain?", "who is Seneca?") that nothing above could answer may be looked up on Wikipedia
-  // by the host; the chat reply below is then only the fallback, used when there is no answer.
-  if (c->wiki_ok && wkTerm(text, c->wiki_term, sizeof(c->wiki_term))) c->wants_wiki = true;
+  // 14. chat
   return hbChat(&H, text);
 }
 
@@ -3992,8 +3984,6 @@ static const char* hbAnimalIn(const char* s) {
 }
 
 static HB_NOINLINE int hikebotReplyInner(const HikeCtx* c, const char* text, char out[][BOT_MSG_MAX + 1]) {
-  c->wiki_q[0] = 0;
-  c->wiki_more = false;
   if (c->test_only || c->calc_only) return hikebotCore(c, text, out);
 
   static char norm[CHAT_WORK_MAX], padded[CHAT_WORK_MAX + 4], msg[CTX_Q_LEN];
@@ -4017,7 +4007,6 @@ static HB_NOINLINE int hikebotReplyInner(const HikeCtx* c, const char* text, cha
   static char r[CTX_Q_LEN];
   int how = ctxResolve(p, norm, now, r, sizeof(r));
   if (how == CTXR_REPLY) { hbMsg(&o, "%s", r); return o.n; }
-  if (how == CTXR_WIKI_MORE) c->wiki_more = true;
   if (how == CTXR_SELF_WHY && c->self.have) {
     static char why[200];
     selfWhy(&c->self, why, sizeof(why));
@@ -4070,15 +4059,7 @@ static HB_NOINLINE int hikebotReplyInner(const HikeCtx* c, const char* text, cha
       if (strlen(nm) > 5 && ctxFind(low, nm)) { snprintf(tn, sizeof(tn), "%s", nm); trail = true; break; }
     }
   }
-  bool looked_up = c->wants_wiki;
-  if (!c->wants_wiki && how == CTXR_REWRITTEN && p->kind == CTX_WIKI && c->wiki_ok && wkTerm(use, c->wiki_term, sizeof(c->wiki_term))) {
-    c->wants_wiki = true;   // a follow-up about an article goes back to Wikipedia, the reply above is the fallback
-    looked_up = true;
-  }
-  if (looked_up) {
-    snprintf(c->wiki_q, sizeof(c->wiki_q), "%s", low);
-    ctxSetTopic(p, CTX_WIKI, c->wiki_term, now);
-  } else if (g_calc_count != calc_before && g_calc_last[0]) {
+  if (g_calc_count != calc_before && g_calc_last[0]) {
     ctxSetTopic(p, CTX_CALC, g_calc_last, now);
   } else if (trail) {
     ctxSetTopic(p, CTX_TRAIL, tn, now);
