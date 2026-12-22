@@ -159,8 +159,13 @@ struct HikePerson {
   uint8_t t_ckn;              // how many checkpoints so far
 };
 
-// 50 people stored in static memory
-static HikePerson g_hike_people[HIKE_PEOPLE];
+// the 50 people live in PSRAM (PsBuf.h, internal RAM if there is no PSRAM), made the first time they are used
+static HikePerson* g_hike_people_p = NULL;
+static inline HikePerson* hikePeopleArr() {
+  if (!g_hike_people_p) g_hike_people_p = (HikePerson*)psBuf(sizeof(HikePerson) * HIKE_PEOPLE);
+  return g_hike_people_p;
+}
+#define g_hike_people (hikePeopleArr())
 static uint16_t g_hike_tick = 0;
 static bool g_hike_ready = false;
 static uint8_t g_hike_cyc[HIKE_TOPIC_COUNT];
@@ -887,8 +892,12 @@ static bool hbLastOk(HbCtx* H) {
 }
 
 // copies of the sentence's words for searches that mark words as used (static: keeps the stack small)
-static HbWords g_hb_scratch[3];
-
+static HbWords* g_hb_scratch_p = NULL;   // in PSRAM
+#define g_hb_scratch (hbScratchArr())
+static inline HbWords* hbScratchArr() {
+  if (!g_hb_scratch_p) g_hb_scratch_p = (HbWords*)psBuf(sizeof(HbWords) * 3);
+  return g_hb_scratch_p;
+}
 static HbWords* hbCopyWords(const HbWords* src, int k) {
   g_hb_scratch[k] = *src;
   return &g_hb_scratch[k];
