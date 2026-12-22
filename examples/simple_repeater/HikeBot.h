@@ -161,8 +161,15 @@ struct HikePerson {
 
 // the 50 people live in PSRAM (PsBuf.h, internal RAM if there is no PSRAM), made the first time they are used
 static HikePerson* g_hike_people_p = NULL;
+
 static inline HikePerson* hikePeopleArr() {
-  if (!g_hike_people_p) g_hike_people_p = (HikePerson*)psBuf(sizeof(HikePerson) * HIKE_PEOPLE);
+  if (!g_hike_people_p) {
+    g_hike_people_p = (HikePerson*)psBuf(sizeof(HikePerson) * HIKE_PEOPLE);
+    if (!g_hike_people_p) {
+      static HikePerson spare[4];
+      g_hike_people_p = spare;
+    }
+  }
   return g_hike_people_p;
 }
 #define g_hike_people (hikePeopleArr())
@@ -892,10 +899,17 @@ static bool hbLastOk(HbCtx* H) {
 }
 
 // copies of the sentence's words for searches that mark words as used (static: keeps the stack small)
-static HbWords* g_hb_scratch_p = NULL;   // in PSRAM
+static HbWords* g_hb_scratch_p = NULL;
 #define g_hb_scratch (hbScratchArr())
+
 static inline HbWords* hbScratchArr() {
-  if (!g_hb_scratch_p) g_hb_scratch_p = (HbWords*)psBuf(sizeof(HbWords) * 3);
+  if (!g_hb_scratch_p) {
+    g_hb_scratch_p = (HbWords*)psBuf(sizeof(HbWords) * 3);
+    if (!g_hb_scratch_p) {
+      static HbWords spare[3];
+      g_hb_scratch_p = spare;
+    }
+  }
   return g_hb_scratch_p;
 }
 static HbWords* hbCopyWords(const HbWords* src, int k) {
