@@ -12,7 +12,7 @@
  *                          (what THIS repeater heard)
  *   anything else       -> "Not found, try !trails"
  *
- * Every reply is at most BOT_MSG_MAX (134) characters INCLUDING the sender prefix "<node name>: ".
+ * Every reply is at most BOT_MSG_MAX (150) characters INCLUDING the sender prefix "<node name>: ".
  * Lookup order: trail, then town, then region. A trail wins over a town with the same name. Replies never begin with '!', so two bot repeaters on one
  * channel can not trigger each other.
  */
@@ -22,7 +22,7 @@
 #include "trails.h"
 
 #ifndef BOT_MSG_MAX
-  #define BOT_MSG_MAX 134      // total message length including "<node name>: "
+  #define BOT_MSG_MAX 150      // total message length including "<node name>: "
 #endif
 #ifndef BOT_Q_MAX
   #define BOT_Q_MAX 4          // most messages one request can produce
@@ -217,6 +217,7 @@ static int trailbotLookup(const char* query, const char* node_name, char out[][B
   int prefix = (int)strlen(node_name) + 2;
   if (prefix > 39) prefix = 39;
   int budget = BOT_MSG_MAX - prefix;   // characters left for the text itself
+  if (budget > 130) budget = 130;
 
   bool towns_only = false;   // "!trails <name>": never a trail
   if (strcmp(q, "trails") == 0) {   // the regions

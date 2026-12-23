@@ -27,7 +27,7 @@
  *
  * Sky: moon phase, moonrise and moonset, and the next meteor shower are worked out from the clock (hbDoMoon, hbDoMeteors).
  *
- * Every message is at most the budget (134 minus the "<node name>: " prefix) and never starts with '!'.
+ * Every message is at most the budget (130, or 150 minus the "<node name>: " prefix if less) and never starts with '!'.
  */
 
 #include "BotContext.h"
@@ -42,12 +42,19 @@
 #include "ChatBot.h"
 #include "SelfBot.h"
 #include "hikeknowledge.h"
+#include "landmarks.h"
+#include "skybot.h"
+#include <ctype.h>
+#include <stdlib.h>
 #include "WildBot.h"
 #include "CalcBot.h"
 #include "RemindBot.h"
 
 #ifndef BOT_MSG_MAX
-  #define BOT_MSG_MAX 134
+  #define BOT_MSG_MAX 150
+#endif
+#ifndef BOT_TEXT_MAX
+  #define BOT_TEXT_MAX 130   // the bot's own words; BOT_MSG_MAX includes "<node name>: "
 #endif
 #ifndef BOT_Q_MAX
   #define BOT_Q_MAX 4
@@ -151,6 +158,7 @@ struct HikePerson {
   uint16_t sg_feat;           // feature bits
   int8_t sg_town, sg_region;  // place filter, -1 none
   uint8_t sg_off;             // how many results were shown already
+  uint16_t sg_dmin, sg_dmax;  // km * 10, 0 = no limit
   uint8_t ask;                // HA_*: the question just asked of this person, 0 = none
   int16_t ask_a;              // what that question needs to remember
   uint32_t last_ts;           // UTC seconds of this person's last message, 0 = unknown (for "welcome back")
@@ -874,6 +882,7 @@ static HB_NOINLINE int hbParseDuration(const char* norm) {
 // the sentence being answered
 
 struct HbCtx {
+  const char* c_text;   // the message as sent
   const HikeCtx* c;
   HbOut o;
   HikePerson* who;
@@ -2132,6 +2141,12 @@ static int hbFit(const HikePerson* p, const Trail* tr, bool strict) {
     if (g == 0) { if (strict) return -1; }
     else if (g < p->sg_glo || g > p->sg_ghi) { if (strict) return -1; score -= 2 * (g < p->sg_glo ? p->sg_glo - g : g - p->sg_ghi); }
   }
+  if (p->sg_dmin || p->sg_dmax) {   // a distance limit is never relaxed
+    int km10 = inf.dist100 < 0 ? -1 : inf.dist100 / 10;
+    if (km10 < 0) return -1;
+    if (p->sg_dmax && km10 > p->sg_dmax) return -1;
+    if (p->sg_dmin && km10 < p->sg_dmin) return -1;
+  }
   int tm = inf.thi < 0 ? -1 : inf.thi;
   if (p->sg_tmax) {
     if (tm < 0) { if (strict) return -1; }
@@ -2207,7 +2222,7 @@ static HB_NOINLINE int hbSuggestList(HbCtx* H, bool more) {
   snprintf(cur, sizeof(cur), "%s", head);
   bool first_in_msg = true;
   int msgs_started = 1;
-  for (int k = off; k < cnt && shown < 5; k++) {
+  for (int k = off; k < cnt && shown < ((p->sg_dmin || p->sg_dmax || p->sg_feat) ? 12 : 5); k++) {
     static char item[100];
     hbFmtItem(&TRAILS[idx[k]], item, sizeof(item));
     int need = (int)strlen(cur) + (first_in_msg ? 0 : 2) + (int)strlen(item);
@@ -2238,11 +2253,34 @@ static HB_NOINLINE int hbSuggestList(HbCtx* H, bool more) {
   return H->o.n;
 }
 
+// "under 4km", "over 10 km", "between 5 and 8 km", "less than 2.5 kms" (read from the raw text: decimals survive)
+static void hbReadKm(const char* text, uint16_t* dmin, uint16_t* dmax) {
+  char s[200];
+  int n = 0;
+  for (; text[n] && n < (int)sizeof(s) - 1; n++) s[n] = (char)tolower((unsigned char)text[n]);
+  s[n] = 0;
+  const char* k = strstr(s, "km");
+  if (!k) k = strstr(s, "kilomet");
+  if (!k) return;
+  const char* e = k;
+  while (e > s && e[-1] == ' ') e--;
+  const char* b = e;
+  while (b > s && (isdigit((unsigned char)b[-1]) || b[-1] == '.')) b--;
+  if (b == e) return;
+  uint16_t v = (uint16_t)(atof(b) * 10 + 0.5);
+  const char* bt = strstr(s, "between ");
+  if (bt && bt < b) { *dmin = (uint16_t)(atof(bt + 8) * 10 + 0.5); *dmax = v; }
+  else if (strstr(s, "over ") || strstr(s, "more than") || strstr(s, "longer than") || strstr(s, "at least")) *dmin = v;
+  else if (strstr(s, "under ") || strstr(s, "less than") || strstr(s, "shorter than") || strstr(s, "up to") || strstr(s, "max") ||
+           strstr(s, "within") || strstr(s, "below")) *dmax = v;
+}
+
 // read the walk preferences out of the sentence into the person's search
 static HB_NOINLINE void hbReadFilters(HbCtx* H, HbWords* w) {
   HikePerson* p = H->who;
   p->sg_glo = p->sg_ghi = 0;
   p->sg_tmin = p->sg_tmax = 0;
+  p->sg_dmin = p->sg_dmax = 0;
   p->sg_feat = 0;
   p->sg_town = p->sg_region = -1;
   p->sg_off = 0;
@@ -2268,13 +2306,15 @@ static HB_NOINLINE void hbReadFilters(HbCtx* H, HbWords* w) {
   if (hbHas(pd, "short;quick;little;brief;lunch;half hour;under an hour;an hour or less;toddler;toddlers;kids;kid;baby;pram;stroller")) p->sg_tmax = 9;   // 90 min
   else if (hbHas(pd, "half day;few hours;a few hours")) { p->sg_tmin = 12; p->sg_tmax = 30; }
   else if (hbHas(pd, "long;full day;all day;big;epic")) p->sg_tmin = 24;
+  hbReadKm(H->c_text, &p->sg_dmin, &p->sg_dmax);
   int d = hbParseDuration(H->norm);
+  if (d > 0 && hbHas(pd, "over;more than;longer than;at least")) p->sg_tmin = (uint8_t)(d / 10 > 250 ? 250 : d / 10);
   if (d > 0 && hbHas(pd, "under;less than;within;max;maximum;up to;no more than")) p->sg_tmax = (uint8_t)(d / 10 > 250 ? 250 : d / 10);
   for (int i = 0; i < HB_FEAT_COUNT; i++) if (hbHas(pd, HB_FEATS[i].keys)) p->sg_feat |= (uint16_t)(1u << i);
 }
 
 static bool hbHasFilters(const HikePerson* p) {
-  return p->sg_ghi || p->sg_tmin || p->sg_tmax || p->sg_feat || p->sg_town >= 0 || p->sg_region >= 0;
+  return p->sg_dmin || p->sg_dmax || p->sg_ghi || p->sg_tmin || p->sg_tmax || p->sg_feat || p->sg_town >= 0 || p->sg_region >= 0;
 }
 
 // ---------------------------------------------------------------------------------------------------------------
@@ -2289,6 +2329,193 @@ static bool hbSafetyWins(const char* padded, bool gearish) {
     return true;
   }
   return false;
+}
+
+static HB_NOINLINE void hbWildSay(HbOut* o, int s);
+static HB_NOINLINE int hbWildExact(HbOut* o, const char* q);
+
+static HB_NOINLINE int hbWildList(HbOut* o, int kind, int idx);
+// ---------------------------------------------------------------------------------------------------------------
+// astronomy (skybot.h), landmarks (landmarks.h) and trail searches by feature or distance
+
+static HB_NOINLINE int hbDoPlanets(HbCtx* H, int only) {
+  if (!H->clk.ok) { hbMsg(&H->o, "My clock isn't set, so I can't work out where the planets are."); return H->o.n; }
+  long now = (long)H->c->now_utc;
+  long midnight = (now + HIKE_TZ_SECS) / 86400L * 86400L - HIKE_TZ_SECS;
+  long eve = midnight + 19L * 3600L + 1800L, dawn = midnight + 29L * 3600L;   // 7:30 pm tonight, 5 am tomorrow
+  static const int order[] = {1, 3, 4, 5, 0};
+  char ev[90] = "", mo[90] = "";
+  for (int k = 0; k < 5; k++) {
+    int p = order[k];
+    if (only >= 0 && p != only) continue;
+    double lon, lat, sun;
+    skyGeo(p, now, &lon, &lat, &sun);
+    double sep = fabs(fmod(lon - sun + 540.0, 360.0) - 180.0);
+    bool e = sep > 14 && skyAlt(lon, lat, eve, HIKE_LAT, HIKE_LON) > 8;
+    bool m = sep > 14 && skyAlt(lon, lat, dawn, HIKE_LAT, HIKE_LON) > 8;
+    if (only >= 0) {
+      const char* when = e && m ? "evening and before dawn" : e ? "in the evening" : m ? "before dawn" : sep <= 14 ? "too close to the Sun to see" : "not well placed at dusk or dawn";
+      hbMsg(&H->o, "%s is in %s: %s%s.", SKY_ORB[p].name, SKY_CONS[skyConAt(lon)].name, e || m ? "look " : "", when);
+      return H->o.n;
+    }
+    if (e) snprintf(ev + strlen(ev), sizeof(ev) - strlen(ev), "%s%s in %s", ev[0] ? ", " : "", SKY_ORB[p].name, SKY_CONS[skyConAt(lon)].name);
+    else if (m) snprintf(mo + strlen(mo), sizeof(mo) - strlen(mo), "%s%s", mo[0] ? ", " : "", SKY_ORB[p].name);
+  }
+  hbMsg(&H->o, "This evening: %s.", ev[0] ? ev : "no bright planets well placed");
+  if (mo[0]) hbMsg(&H->o, "Before dawn: %s.", mo);
+  return H->o.n;
+}
+
+static HB_NOINLINE int hbDoEclipse(HbCtx* H) {
+  if (!H->clk.ok) { hbMsg(&H->o, "My clock isn't set, so I can't tell which eclipse is next."); return H->o.n; }
+  long today = H->clk.year * 10000L + H->clk.mon * 100L + H->clk.day;
+  bool lun = hbHas(H->padded, "lunar;moon"), sol = hbHas(H->padded, "solar;sun");
+  int shown = 0;
+  bool solar = false;
+  for (int i = 0; i < SKY_ECL_COUNT && shown < 2; i++) {
+    const SkyEclipse& e = SKY_ECL[i];
+    if (e.y * 10000L + e.m * 100L + e.d < today || (lun && e.solar) || (sol && !e.solar)) continue;
+    hbMsg(&H->o, "%s: %s eclipse, %d %.3s %d, seen from SE Qld.", shown ? "Then" : "Next", e.what, e.d, HB_MONTHS[e.m - 1], e.y);
+    solar = solar || e.solar;
+    shown++;
+  }
+  if (!shown) hbMsg(&H->o, "My eclipse table ends in 2040 and has nothing further.");
+  else if (solar) hbMsg(&H->o, "Never look at the Sun without certified eclipse glasses.");
+  return H->o.n;
+}
+
+static HB_NOINLINE int hbDoTonight(HbCtx* H) {
+  if (!H->clk.ok) { hbMsg(&H->o, "My clock isn't set. On a dark, clear night, look for the Southern Cross and the Milky Way."); return H->o.n; }
+  hbDoPlanets(H, -1);
+  HbMoon m;
+  hbMoonAt((long)H->c->now_utc, &m);
+  double ra = m.ra * SKY_RAD, dec = m.dec * SKY_RAD, ecl = 23.4393 * SKY_RAD;
+  double lon = atan2(sin(ra) * cos(ecl) + tan(dec) * sin(ecl), cos(ra)) / SKY_RAD - 0.01397 * (H->clk.year - 2000);
+  hbMsg(&H->o, "Moon: %s in %s. Evening constellations: %s.", hbMoonPhaseName(m.elong), SKY_CONS[skyConAt(lon)].name,
+        SKY_MONTH[H->clk.mon - 1]);
+  int today = hbDayOfYear(H->clk.mon, H->clk.day);
+  for (int i = 0; i < HB_NSHOWERS; i++) {
+    int d = hbDayOfYear(HB_SHOWERS[i].mon, HB_SHOWERS[i].day) - today;
+    if (d < -180) d += 365;
+    if (d >= -2 && d <= 3) {
+      hbMsg(&H->o, "Meteors: the %s peak about %d %.3s.", HB_SHOWERS[i].name, HB_SHOWERS[i].day, HB_MONTHS[HB_SHOWERS[i].mon - 1]);
+      break;
+    }
+  }
+  return H->o.n;
+}
+
+static HB_NOINLINE int hbDoSky(HbCtx* H) {
+  if (hbHas(H->padded, "eclipse;eclipses")) return hbDoEclipse(H);
+  static const char* const pk[] = {"mercury", "venus", "", "mars", "jupiter", "saturn"};
+  bool sky_q = hbHas(H->padded, "planet;planets;constellation;constellations;zodiac;sky;tonight;see;where is");
+  for (int p = 0; p < 6; p++)
+    if (pk[p][0] && hbHas(H->padded, pk[p]) && sky_q) return hbDoPlanets(H, p);
+  if (hbHas(H->padded, "planet;planets")) return hbDoPlanets(H, -1);
+  bool con_q = hbHas(H->padded, "constellation;constellations;zodiac;star sign;star signs");
+  if (con_q && hbHas(H->padded, "moon")) {
+    if (!H->clk.ok) { hbMsg(&H->o, "My clock isn't set, so I can't place the Moon."); return H->o.n; }
+    HbMoon m;
+    hbMoonAt((long)H->c->now_utc, &m);
+    double ra = m.ra * SKY_RAD, dec = m.dec * SKY_RAD, ecl = 23.4393 * SKY_RAD;
+    double lon = atan2(sin(ra) * cos(ecl) + tan(dec) * sin(ecl), cos(ra)) / SKY_RAD - 0.01397 * (H->clk.year - 2000);
+    int c = skyConAt(lon);
+    hbMsg(&H->o, "The Moon is in %s now (approximate near a boundary). Spot it: %s.", SKY_CONS[c].name, SKY_CONS[c].tip);
+    return H->o.n;
+  }
+  for (int i = 0; i < SKY_CON_COUNT; i++) {
+    char nm[16];
+    int j = 0;
+    for (; SKY_CONS[i].name[j]; j++) nm[j] = (char)tolower((unsigned char)SKY_CONS[i].name[j]);
+    nm[j] = 0;
+    // "cancer" alone is never taken as a star question
+    if (hbHas(H->padded, nm) && (con_q || (i != 4 && hbHas(H->padded, "stars;find;spot;sky")))) {
+      hbMsg(&H->o, "%s: %s.", SKY_CONS[i].name, SKY_CONS[i].tip);
+      return H->o.n;
+    }
+  }
+  if (con_q) {
+    if (H->clk.ok) hbMsg(&H->o, "In the evenings this month, look for %s. Ask me about one to learn how to spot it.", SKY_MONTH[H->clk.mon - 1]);
+    else hbMsg(&H->o, "The zodiac constellations follow the Sun's path across the sky. Name one and I'll tell you how to spot it.");
+    return H->o.n;
+  }
+  for (int i = 0; i < SKY_NOTE_COUNT; i++)
+    if (hbHas(H->padded, SKY_NOTES[i].keys)) { hbParts(&H->o, SKY_NOTES[i].text); return H->o.n; }
+  // "what can I see in the sky tonight?": one summary of everything that is up
+  if (hbHas(H->padded, "in the sky;in the night sky;sky tonight;night sky;the sky this evening;sky this morning;sky before dawn;"
+                       "up there tonight;see up there;up in the sky;stars tonight;stars are out;stars are up;stars can i see;"
+                       "look up tonight;looking up tonight;anything up tonight;in the heavens;astronomy tonight;sky guide") &&
+      !hbHas(H->padded, "weather;cloud;clouds;cloudy;rain;storm;smoke;red sky;bird;birds;bat;bats;drone;plane;moon;sun"))
+    return hbDoTonight(H);
+  return 0;
+}
+
+static HB_NOINLINE int hbDoLandmark(HbCtx* H) {
+  if (hbHas(H->padded, "landmark;landmarks")) {
+    char cur[BOT_MSG_MAX + 1] = "Landmarks: ";
+    static uint8_t page = 0;
+    page = hbHas(H->padded, "more") ? page + 1 : 0;
+    int msg = 0, sent = 0;
+    for (int i = 0; i < LANDMARK_COUNT; i++) {
+      if ((int)(strlen(cur) + strlen(LANDMARKS[i].name) + 2) > H->o.budget) {
+        if (msg >= page * 3 && sent < 3) { hbMsg(&H->o, "%s", cur); sent++; }
+        msg++;
+        cur[0] = 0;
+      }
+      snprintf(cur + strlen(cur), sizeof(cur) - strlen(cur), "%s%s", cur[0] && cur[strlen(cur) - 1] != ' ' ? ", " : "", LANDMARKS[i].name);
+    }
+    if (cur[0] && msg >= page * 3 && sent < 3) { hbMsg(&H->o, "%s", cur); msg++; }
+    if (msg > page * 3 + sent && H->o.n < BOT_Q_MAX) hbMsg(&H->o, "Send !more landmarks for the rest, or ask about one.");
+    return H->o.n;
+  }
+  // walk, gear, time and safety wording is left to the trail replies
+  if (hbHas(H->padded, "what is there to see;what can i see;what is on it;highlights")) return 0;
+  if (hbHas(H->padded, "how long;how far;how hard;how difficult;how steep;distance;grade;walk;walks;hike;hikes;trail;track;circuit;climb;"
+                       "take;bring;pack;wear;start;starting;finished;sunset;sunrise;moon;compare;weather;remind")) return 0;
+  int best = -1, len = 0;
+  for (int i = 0; i < LANDMARK_COUNT; i++) {
+    char mk[48];
+    const char* m = chatMatchKeys(H->padded, LANDMARKS[i].keys, mk, sizeof(mk));
+    if (m && (int)strlen(mk) > len) { best = i; len = (int)strlen(mk); }
+  }
+  if (best < 0) return 0;
+  bool ask = hbHas(H->padded, "what is;what are;tell me about;tell me;where is;what about;about;info;information;describe;history;how tall;how high");
+  int name_words = 1;
+  for (const char* c = LANDMARKS[best].name; *c; c++) if (*c == ' ') name_words++;
+  if (!ask && hbWordCount(H->norm) > name_words + 1) return 0;
+  const Landmark& L = LANDMARKS[best];
+  hbParts(&H->o, L.text);
+  if (L.walk) hbMsg(&H->o, "Walk: %s. Ask how long it is for the details.", L.walk);
+  for (int i = 0; L.walk && i < TRAIL_COUNT; i++)
+    if (strcmp(TRAILS[i].name, L.walk) == 0) H->who->last_trail = (int16_t)i;
+  return H->o.n;
+}
+
+static HB_NOINLINE int hbExtra(HbCtx* H) {
+  if (hbHas(H->padded, "glow worm;glow worms;glowworm;glowworms") && hbHas(H->padded, "where;what are;what is")) {
+    int g = wildMentionSpecies(H->padded);
+    if (g >= 0) { hbWildSay(&H->o, g); return H->o.n; }
+  }
+  if (hbHas(H->padded, "fungi;fungus") && hbHas(H->padded, "what;which;list") && !hbHas(H->padded, "eat;ghost;bracket")) {
+    int w = hbWildList(&H->o, 1, wildFindCat("fungi"));
+    if (w > 0) return w;
+  }
+  int n = hbDoSky(H);
+  if (n > 0) return n;
+  // "which walks have waterfalls", "trails under 4km", "walks over 3 hours"
+  bool walks = hbHas(H->padded, "walk;walks;hike;hikes;trail;trails;track;tracks;bushwalk;bushwalks");
+  bool list = hbHas(H->padded, "which;list;show me;what;any;all;under;over;less than;more than;between;shorter than;longer than;at least;up to");
+  if (walks && list && !hbHas(H->padded, "take;bring;pack;wear;how long;how far;how hard;what time")) {
+    HikePerson save = *H->who;
+    HbWords& w = *hbCopyWords(&H->w, 0);
+    hbReadFilters(H, &w);
+    HikePerson* p = H->who;
+    if (p->sg_dmin || p->sg_dmax || (p->sg_feat && hbHas(H->padded, "which;list;all")) ||
+        (p->sg_tmin && hbHas(H->padded, "over;more than;longer than;at least")))
+      return hbSuggestList(H, false);
+    *p = save;
+  }
+  return hbDoLandmark(H);
 }
 
 // ---------------------------------------------------------------------------------------------------------------
@@ -3127,6 +3354,7 @@ static HB_NOINLINE int hbCalcChat(HbCtx* H, const char* text, uint16_t id) {
 // follow-up answers, greetings, plans, and questions about the bot itself
 
 static void hbClearFilters(HikePerson* p) {
+  p->sg_dmin = p->sg_dmax = 0;
   p->sg_glo = p->sg_ghi = 0;
   p->sg_tmin = p->sg_tmax = 0;
   p->sg_feat = 0;
@@ -3163,7 +3391,7 @@ static HB_NOINLINE int hbWalkAnswer(HbCtx* H, HbWords* w) {
   if (P->sg_town < 0 && P->sg_region < 0) { P->sg_town = old.sg_town; P->sg_region = old.sg_region; }
   P->ask = HA_NONE;
   if (P->sg_town < 0 && P->sg_region < 0) return hbAskPlace(H, false);   // town first
-  bool place_only = P->sg_glo == 0 && P->sg_ghi == 0 && P->sg_tmin == 0 && P->sg_tmax == 0 && P->sg_feat == 0;
+  bool place_only = P->sg_glo == 0 && P->sg_ghi == 0 && P->sg_tmin == 0 && P->sg_tmax == 0 && P->sg_dmin == 0 && P->sg_dmax == 0 && P->sg_feat == 0;
   if (place_only) {   // just a place: the same list as the !trails tree
     const char* nm = P->sg_town >= 0 ? TRAIL_TOWNS[P->sg_town].name : TRAIL_REGIONS[P->sg_region].name;
     char q[TRAILBOT_QUERY_MAX + 8];
@@ -3538,6 +3766,8 @@ static HB_NOINLINE int hbSelfChat(HbCtx* H) {
   return 0;
 }
 
+static HB_NOINLINE int hbWildExact(HbOut* o, const char* q);
+static HB_NOINLINE int hbWildList(HbOut* o, int kind, int idx);
 static HB_NOINLINE int hikebotCore(const HikeCtx* c, const char* text, char out[][BOT_MSG_MAX + 1]) {
   if (!g_hike_ready) {
     memset(g_hike_cyc, 255, sizeof(g_hike_cyc));
@@ -3551,8 +3781,9 @@ static HB_NOINLINE int hikebotCore(const HikeCtx* c, const char* text, char out[
   H.o.n = 0;
   int prefix = (int)strlen(c->node_name) + 2;
   if (prefix > 39) prefix = 39;
+  H.c_text = text;
   H.o.budget = BOT_MSG_MAX - prefix;
-  if (H.o.budget > BOT_MSG_MAX) H.o.budget = BOT_MSG_MAX;
+  if (H.o.budget > BOT_TEXT_MAX) H.o.budget = BOT_TEXT_MAX;
   if (H.o.budget < 30) return 0;
 
   if (c->calc_only) {   // calcchan: only calculator and conversion requests, nothing remembered and no memory slot used
@@ -3660,6 +3891,12 @@ static HB_NOINLINE int hikebotCore(const HikeCtx* c, const char* text, char out[
     }
   }
 
+  // a request for the list of fungi (nothing about eating them)
+  if (hbHas(H.padded, "what fungi;which fungi;list fungi") && !hbHas(H.padded, "eat;ate;eaten;sick;poisoned")) {
+    int w = hbWildList(&H.o, 1, wildFindCat("fungi"));
+    if (w > 0) return w;
+  }
+
   // 2. safety first
   if (hbSafetyWins(H.padded, gearish)) return hbChat(&H, text);
 
@@ -3741,6 +3978,12 @@ static HB_NOINLINE int hikebotCore(const HikeCtx* c, const char* text, char out[
   if (P->last_intent == HI_SUGGEST && hbWordCount(H.norm) <= 4 &&
       hbHas(H.padded, "more;another;what else;anything else;others;next;more options;other options;show me more;give me more")) {
     return hbSuggestList(&H, true);
+  }
+
+  // 4b. astronomy, landmarks and trail searches by feature or distance
+  {
+    int xr = hbExtra(&H);
+    if (xr > 0) return xr;
   }
 
   // 5a. time until and since ("how long until 5pm", "how many days until Christmas", "how long have I been walking")
@@ -3917,7 +4160,7 @@ static HB_NOINLINE int hikebotCore(const HikeCtx* c, const char* text, char out[
       hbReadFilters(&H, &w2);
       if (hbHasFilters(P)) {
         if (near_q && P->sg_town < 0 && P->sg_region < 0) return hbAskPlace(&H, true);   // "nearest": I don't know where they are
-        bool place_only = P->sg_glo == 0 && P->sg_ghi == 0 && P->sg_tmin == 0 && P->sg_tmax == 0 && P->sg_feat == 0 &&
+        bool place_only = P->sg_glo == 0 && P->sg_ghi == 0 && P->sg_tmin == 0 && P->sg_tmax == 0 && P->sg_dmin == 0 && P->sg_dmax == 0 && P->sg_feat == 0 &&
                           (P->sg_town >= 0 || P->sg_region >= 0);
         if (place_only) {   // just a place: the same list as the !trails tree
           const char* nm = P->sg_town >= 0 ? TRAIL_TOWNS[P->sg_town].name : TRAIL_REGIONS[P->sg_region].name;
@@ -4013,6 +4256,7 @@ static HB_NOINLINE int hikebotReplyInner(const HikeCtx* c, const char* text, cha
   o.n = 0;
   int prefix = (int)strlen(c->node_name) + 2;
   o.budget = BOT_MSG_MAX - (prefix > 39 ? 39 : prefix);
+  if (o.budget > BOT_TEXT_MAX) o.budget = BOT_TEXT_MAX;
 
   static char r[CTX_Q_LEN];
   int how = ctxResolve(p, norm, now, r, sizeof(r));

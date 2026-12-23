@@ -113,7 +113,7 @@ struct NeighbourInfo {
 #define TEST_CH_MAX  3            // most test channels at once (one on/off switch for all of them)
 #define CALC_KEY_FILE "/calc_key" // calculator channel key ('calcchan'): same layout as /bot_key
 #define RELAY_KEY_FILE "/relay_key" // relay channel key ('relaychan'): same layout as /bot_key
-#define BOT_MSG_MAX  134          // trail bot: max bytes of a message INCLUDING "<node name>: "
+#define BOT_MSG_MAX  150          // trail bot: max bytes of a message INCLUDING "<node name>: "
 #define BOT_Q_MAX    4            // trail bot: most messages one request can produce
 #define BOT_ANS_MAX  3            // trail bot: answers waiting to be sent at once (a request is ignored when the queue is full)
 #define BOT_FIFO_MAX (BOT_ANS_MAX * BOT_Q_MAX)   // trail bot: messages waiting (3 answers of up to 4 messages)

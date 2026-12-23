@@ -9,8 +9,8 @@
  *             "what is", "can't" becomes "cannot"), so keys use lowercase letters, digits and single spaces only.
  *   priority  the highest matching topic wins. 60 and up beats a plain trail name in the message.
  *   text      variants separated by '|' (used in turn, so the bot does not repeat itself). Each variant is up to
- *             4 messages separated by '~'. Keep every message to HIKE_PART_MAX (110) characters or fewer, so it
- *             fits a repeater name of up to 22 characters; with a longer name the bot splits a message at a sentence break. Never start a message with '!' and never use '~' or '|'.
+ *             4 messages separated by '~'. Keep every message to HIKE_PART_MAX (130) characters or fewer, so it
+ *             fits a repeater name of up to 18 characters; with a longer name the bot splits a message at a sentence break. Never start a message with '!' and never use '~' or '|'.
  *
  * Safety rules in chatrules.h (emergencies, lost, snakes, storms, low water ...) are checked first and always win.
  * Emergency numbers were checked against Queensland Government and QFES pages; re-check them now and then.
@@ -18,7 +18,7 @@
 
 #include <stdint.h>
 
-#define HIKE_PART_MAX 110
+#define HIKE_PART_MAX 130
 
 struct HikeTopic {
   const char* keys;

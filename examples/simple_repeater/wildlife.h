@@ -77,6 +77,9 @@ static const WildCat WILD_CATS[] = {
   {"Tracks and signs", "tracks and signs|animal tracks|footprints|scats|animal signs", 3},   // 23
   {"Wildlife care", "wildlife care|wildlife rules|wildlife help|caring for wildlife", 3},   // 24
   {"Bush legends", "bush legends|legends|legend|cryptids|cryptid|folklore|bush folklore|tall tales|bush tales", 3},   // 25
+  {"Fungi", "fungi|fungus|mushroom|mushrooms|toadstools", 3},   // 26
+  {"Bush foods", "bush foods|bush food|bush tucker|native foods|native food", 2},   // 27
+  {"Vines and epiphytes", "vines|vine|epiphytes|air plants", 2},   // 28
 };
 #define WILD_CAT_COUNT ((int)(sizeof(WILD_CATS) / sizeof(WILD_CATS[0])))
 
@@ -396,5 +399,46 @@ static const Wild WILDLIFE[] = {
   {25, "Drop bear", "drop bears|dropbear|dropbears", "A giant, fanged, meat-eating marsupial said to drop from gum trees onto people walking below.~Visitors are told to wear forks in their hair or Vegemite behind the ears to keep it away."},
   {25, "Bunyip", "bunyips", "A fearsome water creature of Aboriginal stories, said to lurk in swamps, creeks and billabongs.~Accounts differ, from a seal-like beast to one with a long neck, often said to be heard calling at night."},
   {25, "Queensland tiger", "queensland tigers|qld tiger|qld tigers|north queensland tiger|marsupial tiger|yarri", "A striped, dog-sized, cat-like predator said to prowl the bush of north Queensland.~Reports go back to the 1800s. Some tales link it to the marsupial lion that lived in Queensland long ago."},
+  // ---- added
+  {2, "Green catbird", "catbird|cat bird|baby crying|crying baby|sounds like a baby|bird that sounds like a cat", "Bright green rainforest bird. Its wail sounds like a baby crying or a yowling cat."},
+  {2, "Paradise riflebird", "riflebird", "A velvet black rainforest bird of paradise with a curved bill and a harsh 'yass' call."},
+  {2, "Logrunner", "australian logrunner|logrunners", "A small ground bird that scratches noisily through rainforest leaf litter, often in pairs."},
+  {2, "Eastern bristlebird", "bristlebird", "A rare, shy brown bird of dense grassy undergrowth, more often heard than seen."},
+  {3, "Coxen's fig-parrot", "coxens fig parrot|fig parrot", "A tiny, very rare green parrot of rainforest figs in SEQ and northern NSW."},
+  {3, "Glossy black cockatoo", "glossy black|glossy black cockatoos", "A dark, quiet cockatoo that feeds on she-oak cones. Look for chewed cones below."},
+  {0, "Yellow-bellied glider", "yellow bellied glider", "A large glider of tall eucalypt forest, known for loud night calls and V cuts in bark."},
+  {0, "Feathertail glider", "feather tail glider", "A mouse-sized glider with a feather-like tail that feeds on nectar at night."},
+  {0, "Long-nosed potoroo", "potoroo|potoroos", "A small, shy hopping marsupial that digs for fungi in dense undergrowth."},
+  {13, "Manta ray", "manta|manta rays|mantas", "A huge, harmless ray that filters plankton. Seen off Julian Rocks and Stradbroke, mostly in warmer months."},
+  {13, "Grey nurse shark", "grey nurse|grey nurse sharks", "A slow, toothy but placid shark that gathers at rocky reefs, including Julian Rocks in cooler months."},
+  {13, "Leopard shark", "leopard sharks|zebra shark", "A spotted, gentle bottom-dwelling shark often seen resting on sand at Julian Rocks in summer."},
+  {13, "Sharks", "shark|sharks", "Locals include bull sharks (rivers and coast), grey nurse, leopard and wobbegong sharks. Swim between the flags."},
+  {10, "Glow worms", "glow worm|glowworm|glowworms", "Fly larvae that glow blue-green to lure insects, in damp dark places like Natural Bridge. Best in warm, wet months."},
+  {10, "Fireflies", "firefly|lightning bug|lightning bugs", "Flashing beetles of damp forest edges on warm nights. Watch without torches."},
+  {26, "Ghost fungus", "glow mushroom|glow mushrooms|glowing mushrooms|glowing fungi|glowing fungus", "A pale fungus on dead or living wood that glows faintly green at night. Poisonous: look only."},
+  {26, "Luminous mycena", "mycena|green pepe|tiny glowing mushrooms", "Tiny rainforest fungi that glow on dead palm fronds and wood after summer rain. Turn torches off to see them."},
+  {26, "Bracket fungi", "bracket fungus|shelf fungus|shelf fungi", "Tough shelf-shaped fungi on logs and trunks that help break down wood."},
+  {26, "Bright waxcaps", "waxcap|waxcaps", "Small glossy red, orange or yellow mushrooms in damp forest litter. Admire, don't eat."},
+  {27, "Lemon myrtle", "lemon myrtles", "A rainforest tree whose leaves smell strongly of lemon. Don't collect in national parks."},
+  {27, "Finger lime", "finger limes", "A thorny rainforest shrub with finger-shaped fruit full of tiny juicy beads."},
+  {27, "Davidson's plum", "davidsons plum|davidson plum", "A slender rainforest tree with large hairy leaves and very sour purple fruit."},
+  {27, "Midyim berry", "midyim|midgen berry", "A coastal heath shrub with small white, speckled sweet berries."},
+  {27, "Native raspberry", "native raspberries|atherton raspberry|molucca bramble", "Prickly brambles with red berries on forest edges. Never eat anything you can't identify."},
+  {16, "Nightcap oak", "nightcap oaks", "A very rare ancient tree found wild only in the Nightcap Range. Stay on tracks."},
+  {16, "Southern ochrosia", "ochrosia", "An endangered small rainforest tree with milky sap, found in the Springbrook and border region."},
+  {16, "Booyong", "white booyong|booyongs", "A tall rainforest tree with big wall-like buttress roots."},
+  {17, "Rose gum", "flooded gum|rose gums", "A tall, straight eucalypt with smooth pale bark, in moist valleys."},
+  {16, "Brush cherry", "magenta cherry", "A rainforest tree with glossy leaves and red to magenta fruit."},
+  {16, "Red bopple nut", "bopple nut|monkey nut", "A rainforest tree related to macadamia, with red fruit and large leaves."},
+  {19, "King orchid", "king orchids", "A large rock or tree orchid with sprays of yellow to cream flowers in spring."},
+  {19, "Tongue orchid", "tongue orchids", "A small creeping orchid with thick tongue-like leaves and feathery white flowers."},
+  {28, "Old man's beard", "old mans beard", "Pale hanging tufts on branches, usually a lichen. It grows where the air is clean."},
+  {28, "Water vine", "water vines", "A thick rainforest climber with leaves in fives and dark grape-like fruit."},
+  {28, "Pothos vine", "pothos", "A climber that hugs rainforest trunks, with odd two-part leaves."},
+  {28, "Native wisteria", "native wisterias", "A woody rainforest climber with hanging clusters of purple flowers in spring."},
+  {19, "Boronia", "boronias", "Small scented shrubs with four-petalled pink flowers, mainly late winter and spring."},
+  {19, "Wedding bush", "wedding bushes", "A shrub covered in starry white flowers in spring. Its sap can irritate."},
+  {15, "White cedar fruit", "white cedar", "A deciduous tree whose yellow berries are poisonous to people and dogs."},
+  {15, "Wild nightshades", "nightshade|nightshades|deadly nightshade", "Weedy shrubs with star flowers and small berries, many poisonous. Don't taste them."},
 };
 #define WILD_COUNT ((int)(sizeof(WILDLIFE) / sizeof(WILDLIFE[0])))

@@ -27,7 +27,7 @@
 #include "BotContext.h"
 
 #ifndef BOT_MSG_MAX
-  #define BOT_MSG_MAX 134      // total message length including "<node name>: "
+  #define BOT_MSG_MAX 150      // total message length including "<node name>: "
 #endif
 
 #define CHAT_TEXT_MAX  168     // longest cleaned message kept (characters)

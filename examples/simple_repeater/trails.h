@@ -106,6 +106,11 @@ static const TrailTown TRAIL_TOWNS[] = {
   /* 44 */ {"Baroon Pocket", "baroon|baroon pocket dam", 3},
   /* 45 */ {"Mooloolah River NP", "mooloolah|mooloolah river national park|sippy downs", 3},
   /* 46 */ {"Border Ranges", "border ranges np|border ranges national park|tweed range", 7},
+  /* 47 */ {"Nightcap", "nightcap np|nightcap national park|whian whian", 7},
+  /* 48 */ {"Byron Bay", "byron|broken head", 7},
+  /* 49 */ {"Mount Jerusalem", "mt jerusalem|koonyum|koonyum range|mullumbimby", 7},
+  /* 50 */ {"Burringbar", "mooball|mooball national park", 7},
+  /* 51 */ {"Tyalgum", "brummies road", 7},
 };
 
 static const Trail TRAILS[] = {
@@ -348,10 +353,28 @@ static const Trail TRAILS[] = {
   {45, "Mooloolah River Circuit", "mooloolah river circuit", "~0.5km return, ~20min, wetland, mangroves"},
 
   // ---- Border Ranges National Park (New South Wales, Tweed Range Scenic Drive) ----
-  {46, "Pinnacle Walk", "pinnacle|pinnacle lookout|pinnacle walk and lookout", "0.6km return, 30-45min, Gr 2, lookout, Wollumbin and Tweed Valley views"},
+  {46, "Pinnacle Walk", "pinnacle|pinnacle lookout|pinnacle walk and lookout", "0.6km return, 30-45min, Gr 2, lookout, Mt Warning and Tweed Valley views"},
   {46, "Border Loop Walk", "border loop", "1.5km loop, 15-45min, Gr 2, rainforest, lookout"},
   {46, "Bar Mountain Circuit", "bar mountain", "4km loop, 2h, Gr 3, lookout, eucalypt forest, Mount Barney views"},
   {46, "Brindle Creek Walking Track", "brindle creek|brindle creek track", "6km one way, 3-4h, Gr 3, rainforest, creek, waterfalls, picnic areas"},
+  // ---- Northern Rivers additions ----
+  {47, "Minyon Falls Walk", "minyon falls|minyon falls walking track", "13km return, 3-4h, Gr 3, waterfall, rainforest"},
+  {47, "Protesters Falls Walk", "protesters falls|protestors falls", "1.4km return, 1-1.5h, Gr 3, waterfall, rainforest"},
+  {47, "Big Scrub Loop", "big scrub", "1.5km loop, 30-60min, Gr 3, rainforest, creek, birds"},
+  {47, "Mount Matheson Loop", "mount matheson|mt matheson|matheson loop", "3km loop, 1.5-2h, Gr 3, rainforest"},
+  {47, "Historic Nightcap Track", "historic nightcap|nightcap track", "18km one way, 1-2 days, Gr 4, rainforest, escarpment views"},
+  {47, "Goorgana Track", "goorgana", "18km return, ~12h, ungraded, steep, overgrown, experts only, views"},
+  {47, "Gidjuum Gulganyi Walk", "gidjuum gulganyi|gidjuum", "42km one way, 4 days, Gr 4, booking needed, rainforest, lookouts"},
+  {47, "Peates Mountain", "peates mountain|petes mountain|peates mtn", "fire trail walk, distance not confirmed, ungraded, 601m summit"},
+  {48, "Cape Byron Track", "cape byron|byron lighthouse walk|lighthouse walk", "3.7km loop, 1-3h, Gr 3, beach, headland, rainforest, views"},
+  {48, "Palm Valley Currenbah", "palm valley currenbah|currenbah", "0.7km loop, 10min, accessible, palm rainforest"},
+  {48, "Three Sisters Track", "three sisters", "1.6km return, 30-45min, Gr 2, coast, rainforest, views"},
+  {49, "Unicorn Falls Track", "unicorn falls", "4.2km return, 1-2h, Gr 3, waterfall, swim, rainforest"},
+  {49, "Mount Chowan", "mt chowan|chowan", "9.4km return, ~4h, ungraded, steep, off-track to summit marker"},
+  {49, "Rayners Track", "rayners|rayners walking track", "4km, ~1.5h, Gr 2, open forest, creeks"},
+  {49, "Boogarem Falls", "boogarem falls|boogarem|koonyum lookout", "~5.3km, 1.5-2h, ungraded, waterfall, lookout"},
+  {50, "Burringbar Mountain", "mount burringbar|mt burringbar", "3km return, ~2h, ungraded, steep, rainforest, views"},
+  {51, "Brummies Lookout", "brummies|brummies lookout track", "7.7km return, 3-4.5h, ungraded, steep, lookout, Mt Warning views"},
 };
 
 #define TRAIL_REGION_COUNT ((int)(sizeof(TRAIL_REGIONS) / sizeof(TRAIL_REGIONS[0])))
