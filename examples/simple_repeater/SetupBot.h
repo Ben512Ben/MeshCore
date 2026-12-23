@@ -28,6 +28,7 @@ struct SetupState {
   struct { uint8_t len; uint8_t key[32]; } filter[SU_FILTER_MAX];
   char name[SU_NAME_MAX][SU_NAME_LEN];
   struct { uint8_t len; uint8_t key[3]; } hop[SU_HOP_MAX];   // only the ones you added yourself
+  uint8_t allow_more[4];   // allowed channels 2 to 5 (allow_set = how many, allow_hash = the first). Added last: older files end before it
 };
 #define SU_STATE_MAGIC 0x31505553UL   // "SUP1"
 
@@ -97,7 +98,7 @@ class SetupBot {
         if (it == SUI_TEST) snprintf(q, sizeof(q), "Test channel %d key is saved. Change it? !yes / !no", p.slot);
         else if (it == SUI_WIFI) snprintf(q, sizeof(q), "A WiFi network is saved. Change it? !yes / !no");
         else if (it == SUI_BEACON) snprintf(q, sizeof(q), "Beacon channel is saved. Change it? !yes / !no");
-        else if (it == SUI_CHANALLOW) snprintf(q, sizeof(q), "An extra allowed channel is set. Change it? !yes / !no");
+        else if (it == SUI_CHANALLOW) snprintf(q, sizeof(q), "Extra allowed channels are set. Add or clear? !yes / !no");
         else snprintf(q, sizeof(q), "%s key is saved. Change it? !yes / !no", t);
         break;
       case S_VALUE:
@@ -105,7 +106,7 @@ class SetupBot {
         else if (it == SUI_WIFI) snprintf(q, sizeof(q), "Send the WiFi network name, starting with !");
         else if (it == SUI_BEACON) snprintf(q, sizeof(q), "Send beacon channel: !#name or !key");
         else if (it == SUI_RELAYCH) snprintf(q, sizeof(q), "Send relay channel key: !#name or !key (relay commands work only there)");
-        else if (it == SUI_CHANALLOW) snprintf(q, sizeof(q), "Extra channel to allow: !#name, !2-char hash, or !none");
+        else if (it == SUI_CHANALLOW) snprintf(q, sizeof(q), "Channel to add: !#name, !2-char hash, or !none to clear all");
         else snprintf(q, sizeof(q), "Send %s key: !#name or !key", t);
         break;
       case S_PASS: snprintf(q, sizeof(q), "Send the WiFi password, starting with ! (!none if open)"); break;

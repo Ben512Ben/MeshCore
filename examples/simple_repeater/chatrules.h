@@ -198,7 +198,7 @@ static const ChatRule CHAT_RULES[] = {
   {"hello;hi;hey;howdy;good morning;good afternoon;good evening;morning;afternoon;evening;yo;hullo;greetings", 38, 0,
    "Hello @. What's on your mind?|Hi @. How are you finding the trails?|G'day @. How can I help?|Hey @. Tell me what you're up to.|Hello there, @. What are you up to today?|Hi @, good to hear from you. How can I help?"},
   {"bye;goodbye;see you;cya;goodnight;catch you later", 38, CHAT_NOJOKE,
-   "Bye @. Stay safe out there.|See you, @. Enjoy the walk.|Goodbye @. Let the mountain take care of you.|Catch you later, @. Take water.|Bye for now, @. Tell me how it goes."},
+   "Bye @. Stay safe out there.|See you, @. Enjoy the walk.|Goodbye @. Let the mountain take care of you.|Catch you later, @. Take water.|Bye for now, @. Tell me how it goes.|Thanks for the company, @. Come back any time!|Lovely chatting, @. I'm here whenever you like."},
   {"thanks;thank you;cheers;ta;appreciate it", 38, 0,
    "You're welcome, @.|Any time.|Happy to chat.|No worries.|Glad to help, @.|My pleasure."},
 
@@ -366,7 +366,7 @@ static const ChatRule CHAT_RULES[] = {
   {"hold on;one sec;one moment;give me a sec;give me a minute;brb;be right back;back in a sec;just a sec;hang on;hang on a sec;hold up", 40, 0,
    "No rush, @. I'll be here.|Take your time.|Righto. I'm not going anywhere.|Sure thing."},
   {"got to go;have to go;need to go;heading off;i am off;off i go;i am leaving;talk later;talk soon;ttyl;have to run", 39, CHAT_NOJOKE,
-   "Righto. Stay safe, @.|See you, @. Enjoy it.|Catch you later, @.|Go well, @. Say hi if you want company.|Bye for now, @."},
+   "Righto. Stay safe, @.|See you, @. Enjoy it.|Catch you later, @.|Go well, @. Say hi if you want company.|Bye for now, @.|Thanks for dropping by, @. I really enjoyed it."},
   {"friday;fridays;friyay;end of the week", 44, 0,
    "Friday! The best day to plan a walk.|Nearly the weekend, @. Got a plan?|Friday feeling. Any walks planned?|Weekend's coming. Where to?"},
   {"monday;mondays;back to work;work tomorrow;monday blues", 44, 0,

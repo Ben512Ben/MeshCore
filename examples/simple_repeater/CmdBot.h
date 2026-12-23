@@ -456,11 +456,14 @@ static void cbParse(const char* name, const char* body, uint32_t now, int32_t so
       cbTempSet(r, last, now);                                            // the newest value is also the current temperature
       cbSetTHL(r, cbRound10(tmax), cbRound10(tmin), now);
     }
-  } else if (cbStarts(body, "Battery ") && cbDigit(body[8])) {            // daily report: "Battery 85%, ..."
-    int pct = atoi(body + 8);
-    if (pct >= 0 && pct <= 100) {
+  } else if (cbStarts(body, "Battery ") && cbDigit(body[8])) {            // daily report: "Battery 3.92V 80%, ..." or "Battery 85%, ..."
+    int mv = 0;
+    const char* v = cbFixed(body + 8, &mv);
+    bool has_volts = v && *v == 'V';
+    int pct = has_volts ? 0 : atoi(body + 8);
+    if (has_volts || (pct >= 0 && pct <= 100)) {
       r = cbGet(name, now);
-      cbBatt(r, 3000 + pct * 12, true, now);
+      cbBatt(r, has_volts ? mv : 3000 + pct * 12, !has_volts, now);
       const char* ct = strstr(body, "Chip temp hi ");                     // "... Chip temp hi 47C lo 15C. ..."
       int hi, lo;
       const char* e = ct ? cbWhole(ct + 13, &hi) : NULL;

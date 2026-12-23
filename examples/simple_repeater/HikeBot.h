@@ -49,6 +49,7 @@
 #include "WildBot.h"
 #include "CalcBot.h"
 #include "RemindBot.h"
+#include "LastChat.h"
 
 #ifndef BOT_MSG_MAX
   #define BOT_MSG_MAX 150
@@ -1441,6 +1442,7 @@ static HB_NOINLINE int hbDoFinish(HbCtx* H, int t_in) {
     p->flags &= ~HP_MULTIDAY;
     if (t != HT_NONE) p->last_trail = (int16_t)t;
     bool split = mid > start && dir != HD_NONE && (long)(mid - start) / 60 >= 1 && (long)(mid - start) / 60 < elapsed;
+    uint16_t usual = p->pace_pct;   // their pace before this hike
     hbExplainElapsed(H, elapsed, t, true, split);
     if (split) {   // how the two halves went
       int first = (int)((mid - start) / 60);
@@ -1451,6 +1453,20 @@ static HB_NOINLINE int hbDoFinish(HbCtx* H, int t_in) {
       if (dir == HD_DOWN) hbMsg(&H->o, "Up in %s, back down in %s, %s in total.", a1, a2, tt);
       else if (dir == HD_UP) hbMsg(&H->o, "Down in %s, back up in %s, %s in total.", a1, a2, tt);
       else hbMsg(&H->o, "First half %s, second half %s, %s in total.", a1, a2, tt);
+    }
+    if (elapsed >= 5 && H->c->self.have) {   // the tally, and a cheer
+      int dist = -1;
+      bool quicker = false;
+      if (t >= 0) {
+        HikeInfo ti;
+        hbParseInfo(TRAILS[t].info, &ti);
+        dist = ti.dist100;
+        quicker = usual && ti.thi > 0 && elapsed * 100 / ti.thi + 5 < usual;
+      }
+      char name[CHAT_NAME_MAX + 8], msg[BOT_MSG_MAX + 1];
+      chatCleanName(H->c->sender, H->c->slen, name);
+      lcTally(chatHash(name, (int)strlen(name)), H->c->self.uptime_s, dist, quicker, name, msg, sizeof(msg));
+      if (H->o.n < BOT_Q_MAX - 1) hbMsg(&H->o, "%s", msg);   // (the last message is kept for "How was it?")
     }
     if (elapsed >= 20 && H->o.n < BOT_Q_MAX) {   // how was it? (the answer is remembered and used when suggesting walks)
       hbMsg(&H->o, "How was it?");
@@ -2320,7 +2336,52 @@ static bool hbHasFilters(const HikePerson* p) {
 // ---------------------------------------------------------------------------------------------------------------
 // safety: the high priority chat rules always win
 
+// Injuries and medical trouble however they are worded ("I broke my ankle", "my mate's leg is broken"). The safety rules in
+// chatrules.h only match fixed phrases, so these used to fall through to chat and could get a joke.
+// padded = " words like this ". 0 = no, 1 = a minor injury, 2 = serious
+static int hbInjury(const char* padded) {
+  // said outright, no body part needed
+  static const char* const grave[] = {" bleeding ", " unconscious ", " not breathing ", " cannot breathe ", " cant breathe ", " can not breathe ",
+    " struggling to breathe ", " heart attack ", " chest pain", " collapsed ", " passed out ", " fainted ", " seizure ", " anaphyla", " hypothermi",
+    " heat stroke ", " heatstroke ", " having a stroke ", " bitten by ", " bit me ", " snake bite ", " snakebite ", " had a fall ", " fell off ",
+    " fell down ", " cannot walk ", " cant walk ", " can not walk ", " cannot move ", " cannot stand ", " is hurt ", " am hurt ", " badly hurt ",
+    " is injured ", " am injured ", " broken bone", " hes hurt ", " shes hurt ", " theyre hurt ", " hes injured ", " shes injured ",
+    " he s hurt ", " she s hurt "};
+  for (size_t i = 0; i < sizeof(grave) / sizeof(grave[0]); i++) if (strstr(padded, grave[i])) return 2;
+
+  // an injury word and a body part close together, either way round
+  const char* w[64];
+  int len[64], n = 0;
+  for (const char* p = padded; *p && n < 64;) {
+    while (*p == ' ') p++;
+    if (!*p) break;
+    w[n] = p;
+    while (*p && *p != ' ') p++;
+    len[n] = (int)(p - w[n]);
+    n++;
+  }
+  int level = 0;
+  for (int i = 0; i < n; i++) {
+    bool bad = hbWordIn(w[i], len[i], "broke;broken;fractured;fracture;dislocated;crushed;smashed;gashed;snapped");
+    bool mild = hbWordIn(w[i], len[i], "hurt;hurts;hurting;injured;twisted;rolled;sprained;strained;cut;burnt;burned;sore;swollen");
+    if (!bad && !mild) continue;
+    for (int j = i - 3; j <= i + 3; j++) {
+      if (j < 0 || j >= n || j == i) continue;
+      bool head = hbWordIn(w[j], len[j], "head;neck;spine;skull");
+      bool part = head || hbWordIn(w[j], len[j], "ankle;ankles;leg;legs;arm;arms;wrist;knee;knees;foot;feet;hip;back;shoulder;rib;ribs;collarbone;"
+                                                 "hand;finger;fingers;toe;toes;elbow;nose;jaw;pelvis;thigh;shin;calf");
+      if (!part) continue;
+      // "back" is mostly a direction: only "my back", "his back" ...
+      if (hbWordIn(w[j], len[j], "back") && !(j > 0 && hbWordIn(w[j - 1], len[j - 1], "my;his;her;their;your;our"))) continue;
+      int l = (bad || head) ? 2 : 1;
+      if (l > level) level = l;
+    }
+  }
+  return level;
+}
+
 static bool hbSafetyWins(const char* padded, bool gearish) {
+  if (hbInjury(padded)) return true;
   for (int i = 0; i < CHAT_RULE_COUNT; i++) {
     if (CHAT_RULES[i].prio < 90) continue;
     char mk[44];
@@ -3581,6 +3642,11 @@ static HB_NOINLINE int hbGreet(HbCtx* H, const char* text) {
   HikePerson* P = H->who;
   char name[CHAT_NAME_MAX + 8];
   chatCleanName(c->sender, c->slen, name);
+  if (g_lc_greeting) {   // LastChat.h has already said hello: just carry on the conversation
+    if (P->last_trail >= 0) hbMsg(&H->o, "Last time we talked about %s. How did it go?", TRAILS[P->last_trail].name);
+    else hbMsg(&H->o, "What can I do for you today?");
+    return H->o.n;
+  }
   static uint8_t cyc = 255;
   cyc = (cyc == 255) ? (uint8_t)(c->seed % 3) : (uint8_t)((cyc + 1) % 3);
   bool known = H->prev_ts != 0 && c->now_utc != 0 && c->now_utc >= H->prev_ts;
@@ -4249,6 +4315,25 @@ static HB_NOINLINE int hikebotReplyInner(const HikeCtx* c, const char* text, cha
   CtxPerson* p = ctxPerson(id);
   if (now - p->seen_at > CTX_SURE_S) p->asked = 0;
   p->seen_at = now;
+  int hurt = hbInjury(padded);
+  if (hurt) {   // a plain, serious answer: never chat, never a joke
+    p->pending[0] = 0;
+    if (g_hike_ready) hikePersonFor(id, c->now_utc)->ask = HA_NONE;
+    ctxLearn(p, norm);   // (so it can ask how they are another day)
+    HbOut h;
+    h.out = out;
+    h.n = 0;
+    int pre = (int)strlen(c->node_name) + 2;
+    h.budget = BOT_MSG_MAX - (pre > 39 ? 39 : pre);
+    if (h.budget > BOT_TEXT_MAX) h.budget = BOT_TEXT_MAX;
+    if (hurt == 2) {
+      hbMsg(&h, "That sounds serious, %s. Call 000 now (112 from a mobile). Stay still and keep warm.", name);
+      hbMsg(&h, "I'm only a bot and can't send help. Mesh messages may not reach rescuers.");
+    } else {
+      hbMsg(&h, "Sorry you're hurt, %s. Stop and rest it. If you can't put weight on it or it gets worse, call 000.", name);
+    }
+    return h.n;
+  }
   if (hbSafetyWins(padded, false)) { p->pending[0] = 0; return hikebotCore(c, text, out); }
 
   HbOut o;
@@ -4347,13 +4432,118 @@ static HB_NOINLINE int hikebotReplyInner(const HikeCtx* c, const char* text, cha
 
 // the entry point. Remembers what kind of thing the bot said last (a question, a tip, a joke ...), so a short reply to it ("yes", "lol",
 // "why", "good, and you?") is answered to fit. chatbotReply does that for its own replies; every other reply is noted here.
-static HB_NOINLINE int hikebotReply(const HikeCtx* c, const char* text, char out[][BOT_MSG_MAX + 1]) {
+static HB_NOINLINE int hikebotReplyNoted(const HikeCtx* c, const char* text, char out[][BOT_MSG_MAX + 1]) {
   uint16_t t0 = g_chat_tick;
   int n = hikebotReplyInner(c, text, out);
   if (n > 0 && !c->test_only && !c->calc_only && g_chat_tick == t0) {
     char name[CHAT_NAME_MAX + 8];
     chatCleanName(c->sender, c->slen, name);
     chatNoteText(ctxPerson(chatHash(name, (int)strlen(name))), out[n - 1], c->now_utc);
+  }
+  return n;
+}
+
+// Around the reply: how long since the last chat, greetings after a quiet spell, and a little gratitude (LastChat.h).
+// Only real chat on the bot channel counts: not signal tests, not the calculator (nor the test, calc and relay channels).
+static HB_NOINLINE int hikebotReply(const HikeCtx* c, const char* text, char out[][BOT_MSG_MAX + 1]) {
+  g_lc_greeting = false;
+  if (c->test_only || c->calc_only || !c->self.have) return hikebotReplyNoted(c, text, out);
+
+  static char norm[CHAT_WORK_MAX], padded[CHAT_WORK_MAX + 4];
+  chatNorm(text, norm, sizeof(norm));
+  snprintf(padded, sizeof(padded), " %s ", norm);
+  char tq[TRAILBOT_QUERY_MAX + 8];
+  trailbotNorm(text, tq, sizeof(tq));
+  if (strcmp(tq, "test") == 0 || strcmp(tq, "ping") == 0 || hbHas(padded, HB_RADIO_PHRASES)) return hikebotReplyNoted(c, text, out);
+
+  char name[CHAT_NAME_MAX + 8];
+  chatCleanName(c->sender, c->slen, name);
+  uint16_t id = chatHash(name, (int)strlen(name));
+  uint32_t now = c->self.uptime_s;
+  LcPerson* me = lcPerson(id, now);
+  bool urgent = hbSafetyWins(padded, false) ||   // (wider than the safety rules: a greeting must never get in the way of trouble)
+                hbHas(padded, "help;emergency;sos;ambulance;hurt;hurts;injured;injury;broke;broken;bleeding;bitten;stung;lost;stuck;fell;fallen;unconscious;breathe;chest pain");
+  int q = urgent ? LCQ_NONE : lcQuestion(padded);
+
+  // the hike timer and reminders, before and after: a message that works them gets no greeting
+  HikePerson none;
+  memset(&none, 0, sizeof(none));
+  HikePerson was = g_hike_ready ? *hikePersonFor(id, c->now_utc) : none;
+  int reminders = remindCount();
+  uint32_t calcs = g_calc_count;
+
+  int n;
+  if (q != LCQ_NONE) {
+    n = 1;   // written below, once this message has been recorded
+  } else {
+    bool quiet = g_lc.id1 == 0 || now - g_lc.t1 >= LC_QUIET_S;
+    bool missed = me->chatted && now - me->last >= LC_MISSED_S;
+    bool owed = me->pend != LCG_NONE && now - me->last < LC_CONV_GAP_S;
+    g_lc_greeting = !urgent && (quiet || missed || owed);
+    n = hikebotReplyNoted(c, text, out);
+    g_lc_greeting = false;
+    if (g_calc_count != calcs) return n;          // the calculator is not a chat
+    if (n <= 0 && !c->wants_wiki) return n;       // nothing was said
+  }
+  lcRecord(me, now);
+  if (q != LCQ_NONE) lcAnswer(me, q, name, now, out[0], BOT_MSG_MAX + 1);
+  if (c->wants_wiki || n <= 0) return n;          // the answer comes later: any greeting waits for the next message
+
+  const HikePerson* is = g_hike_ready ? hikePersonFor(id, c->now_utc) : &none;
+  if (q != LCQ_NONE) me->pend = LCG_NONE;        // the answer already says how long it has been
+  bool practical = (was.ask != 0 && was.ask != HA_HOWWAS && me->turns > 1) || (was.ask == HA_FINISH) || is->ask == HA_FINISH || was.t_start != is->t_start || was.t_mid != is->t_mid || reminders != remindCount() ||
+                   hbHas(padded, "remind;reminder;reminders;timer;finished;starting;setting off;heading out;back at;made it");
+  if (urgent || practical) return n;
+
+  uint32_t other = 0;
+  bool has_other = lcOther(me, &other);
+  int topic = q != LCQ_NONE ? SELF_NONE : selfTopic(padded);
+  char d[32];
+
+  if (me->pend != LCG_NONE && n < BOT_Q_MAX) {   // the greeting goes first, then the answer
+    char mention[32];
+    int ml = c->slen < 31 ? c->slen : 31;
+    while (ml > 0 && ml < c->slen && ((unsigned char)c->sender[ml] & 0xC0) == 0x80) ml--;
+    memcpy(mention, c->sender, ml);
+    mention[ml] = 0;
+    memmove(out[1], out[0], (size_t)n * (BOT_MSG_MAX + 1));
+    lcGreeting(me, mention, c->seed, out[0], BOT_MSG_MAX + 1);
+    me->pend = LCG_NONE;
+    me->greeted = true;
+    n++;
+    if (topic != SELF_LONELY) return n;
+  }
+
+  if (topic == SELF_LONELY && n < BOT_Q_MAX) {   // neighbours were answered above: now people
+    if (has_other) {
+      lcDur(now - other, d, sizeof(d));
+      snprintf(out[n++], BOT_MSG_MAX + 1, "As for people, my last chat before this one was %s ago. Glad you're here!", d);
+    } else {
+      lcDur(now, d, sizeof(d));
+      if (me->has_prev) snprintf(out[n++], BOT_MSG_MAX + 1, "As for people, you're my only chat since I restarted. I'm glad of it!");
+      else snprintf(out[n++], BOT_MSG_MAX + 1, "As for people, you're my first chat since I restarted %s ago.", d);
+    }
+  } else if (topic == SELF_MOOD && !me->greeted && has_other && now - other >= LC_QUIET_S && n < BOT_Q_MAX) {
+    lcDur(now - other, d, sizeof(d));
+    snprintf(out[n++], BOT_MSG_MAX + 1, "It's been %s since anyone else chatted, so this is a treat.", d);
+  } else if (q == LCQ_NONE && topic == SELF_NONE && !me->greeted && n < BOT_Q_MAX) {
+    int l = (int)strlen(out[n - 1]);
+    if (l == 0 || out[n - 1][l - 1] == '?') return n;
+    if (me->turns >= 3 && !me->thanked) {   // a thank-you, once a conversation, that does not sound like a goodbye
+      static const char* const t[4] = {"I'm really enjoying this, %s.", "You're good company, %s.", "I love a good chat, %s.",
+                                       "It's great having you here, %s."};
+      snprintf(out[n++], BOT_MSG_MAX + 1, t[c->seed % 4], name);
+      me->thanked = true;
+    } else if (me->turns == 2 && (c->seed >> 4) % 3 == 0 && c->now_utc != 0) {   // a friendly question, once a day at most
+      CtxPerson* cp = ctxPerson(id);
+      uint16_t day = (uint16_t)(c->now_utc / 86400UL + 1);
+      if (cp->how_day != day && !ctxHealth(cp)) {
+        snprintf(out[n], BOT_MSG_MAX + 1, "How are you?");
+        chatNoteText(cp, out[n], c->now_utc);
+        cp->how_day = day;
+        n++;
+      }
+    }
   }
   return n;
 }
