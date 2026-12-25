@@ -177,7 +177,10 @@ uint8_t MyMesh::handleLoginReq(const mesh::Identity& sender, const uint8_t* secr
     client->out_path_len = OUT_PATH_UNKNOWN;  // need to rediscover out_path
   }
 
-  if (client->isAdmin()) stopSleepCycle();   // an admin login ends a running sleep cycle
+  if (client->isAdmin()) {
+    stopSleepCycle();   // an admin login ends a running sleep cycle
+    bridgeAdminActivity();
+  }
 
   uint32_t now = getRTCClock()->getCurrentTimeUnique();
   memcpy(reply_data, &now, 4);   // response packets always prefixed with timestamp
@@ -481,13 +484,18 @@ void MyMesh::sendFloodReply(mesh::Packet* packet, unsigned long delay_millis, ui
 bool MyMesh::allowPacketForward(const mesh::Packet *packet) {
   if (_prefs.disable_fwd) return false;
   if (block_name_hit) return false;                // sender is on the blockname list (Public / filter channels)
-  if (chanAllowBlocks(packet)) return false;       // channel is not on the chanallow whitelist
+  if (bridge_on) {                                 // the bridge's own list replaces chanallow while it is on
+    if (!bridgeAllows(packet)) {
+      bridge_blocked++;
+      return false;
+    }
+  } else if (chanAllowBlocks(packet)) return false;   // channel is not on the chanallow whitelist
   if (packet->isRouteFlood() && blockHopCheck(packet)) return false;   // first relay is on the blockhop list
   if (packet->isRouteFlood()
       && mesh::isFloodHopLimitExceeded(packet, _prefs.flood_max, _prefs.flood_max_unscoped, _prefs.flood_max_advert)) {
     return false;
   }
-  if (packet->isRouteFlood() && recv_pkt_region == NULL) {
+  if (!bridge_on && packet->isRouteFlood() && recv_pkt_region == NULL) {   // the bridge ignores region rules
     MESH_DEBUG_PRINTLN("allowPacketForward: unknown transport code, or wildcard not allowed for FLOOD packet");
     return false;
   }
@@ -527,6 +535,11 @@ void MyMesh::logRxRaw(float snr, float rssi, const uint8_t raw[], int len) {
 }
 
 void MyMesh::logRx(mesh::Packet *pkt, int len, float score) {
+  if (bridge_on) {
+    bridge_rx[pkt->side & 1]++;
+    bridge_active_ms = millis();
+    bridgeHeard(pkt);
+  }
 #ifdef WITH_BRIDGE
   if (_prefs.bridge_pkt_src == 1) {
     bridge.sendPacket(pkt);
@@ -553,6 +566,10 @@ void MyMesh::logRx(mesh::Packet *pkt, int len, float score) {
 }
 
 void MyMesh::logTx(mesh::Packet *pkt, int len) {
+  if (bridge_on) {
+    bridge_tx[_tx_side & 1]++;
+    bridge_active_ms = millis();
+  }
 #ifdef WITH_BRIDGE
   if (_prefs.bridge_pkt_src == 0) {
     bridge.sendPacket(pkt);
@@ -616,7 +633,9 @@ mesh::DispatcherAction MyMesh::onRecvPacket(mesh::Packet* pkt) {
   } else {
     recv_pkt_region = NULL;
   }
-  return Mesh::onRecvPacket(pkt);
+  mesh::DispatcherAction action = Mesh::onRecvPacket(pkt);
+  if (bridge_on && action != ACTION_RELEASE && action != ACTION_MANUAL_HOLD) bridgeRoute(pkt);
+  return action;
 }
 
 void MyMesh::onAnonDataRecv(mesh::Packet *packet, const uint8_t *secret, const mesh::Identity &sender,
@@ -734,6 +753,7 @@ void MyMesh::onPeerDataRecv(mesh::Packet *packet, uint8_t type, int sender_idx, 
     memcpy(&timestamp, data, 4);
 
     if (timestamp > client->last_timestamp) { // prevent replay attacks
+      if (client->isAdmin()) bridgeAdminActivity();
       int reply_len = handleRequest(client, timestamp, &data[4], len - 4);
       if (reply_len == 0) return; // invalid command
 
@@ -770,6 +790,7 @@ void MyMesh::onPeerDataRecv(mesh::Packet *packet, uint8_t type, int sender_idx, 
       bool is_retry = (sender_timestamp == client->last_timestamp);
       client->last_timestamp = sender_timestamp;
       client->last_activity = getRTCClock()->getCurrentTime();
+      bridgeAdminActivity();
 
       // len can be > original length, but 'text' will be padded with zeroes
       data[len] = 0; // need to make a C string again, with null terminator
@@ -1353,6 +1374,7 @@ void MyMesh::radioWake() {
   radio_driver.setTxPower(_prefs.tx_power_dbm);
   radio_driver.setRxBoostedGainMode(_prefs.rx_boosted_gain);
   radio_driver.setCADEnabled(_prefs.cad_enabled);
+  if (bridge_on) bridgeStart();   // a sleep or radio restart ends hopping: start it again
 }
 
 // Radio restart: the same full restart a sleep wake does, with a short pause so the front-end chip power settles.
@@ -3303,6 +3325,11 @@ void MyMesh::handleCommand(uint32_t sender_timestamp, char *command, char *reply
     command += 3;
   }
 
+  if (strcmp(command, "bridge") == 0 || strncmp(command, "bridge ", 7) == 0) {
+    handleBridgeCommand(command + 6, reply);
+    return;
+  }
+
   if (handleSleepCommands(sender_timestamp, command, reply)) return;   // sleep*, battlog, blockhop
 
   // handle ACL related commands
@@ -3462,6 +3489,7 @@ void MyMesh::loop() {
 #endif
 
   mesh::Mesh::loop();
+  bridgeService();
 
   if (next_flood_advert && millisHasNowPassed(next_flood_advert)) {
     mesh::Packet *pkt = createSelfAdvert();
@@ -3479,6 +3507,7 @@ void MyMesh::loop() {
 
   if (set_radio_at && millisHasNowPassed(set_radio_at)) { // apply pending (temporary) radio params
     set_radio_at = 0;                                     // clear timer
+    if (bridge_on) bridgeStop();                          // tempradio ends the bridge
     radio_driver.setParams(pending_freq, pending_bw, pending_sf, pending_cr);
     MESH_DEBUG_PRINTLN("Temp radio params");
   }
