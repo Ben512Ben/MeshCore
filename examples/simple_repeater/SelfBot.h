@@ -766,13 +766,12 @@ static bool aboutAnswer(int topic, const HikeRelayCmd* rc, int rc_n, uint32_t se
                          "My chat side works the same way: it picks up keywords, swaps I and you, and asks for more.");
       return true;
     case ABOUT_CAN: {
-      int n = snprintf(out, osz, "I help with trails and towns (try !trails), walk ideas, hike timers and when to start to beat sunset.~"
-                                 "I also know wildlife, sun and moon times, reminders, sums and units, Wikipedia (!more), follow-ups, and !test for a signal check.");
+      int n = snprintf(out, osz, "I help with trails (try !trails), walk ideas, comparing walks, what to pack, hike timers and when to start to beat sunset.~"
+                                 "Also safety tips, wildlife, sun, moon and meteors, reminders, sums and units, follow-ups, and !test for signal.");
       if (shown > 0 && n < osz - 8) {
         n += snprintf(out + n, osz - n, "~I can also ask other repeaters: %s%s.", list, total > shown ? " and more" : "");
       }
-      if (n < osz - 8)
-        snprintf(out + n, osz - n, "~Ask what I can do with trails, walks, timers, reminders, the calculator, wildlife, the sky%s.", shown > 0 ? " or relay" : "");
+      if (n < osz - 8) snprintf(out + n, osz - n, "~For more, send !what can you do with timers (or trails, reminders, wildlife).");
       return true;
     }
     case ABOUT_D_TRAILS:

@@ -48,6 +48,11 @@ struct CtxPerson {
   int16_t fb_trail;                       // which trail (-1 = not known)
   uint16_t how_day;                       // day number when "How are you?" was last asked (0 = never)
   uint8_t greets;                         // greetings answered (0 = first visit)
+  uint8_t asked_q;                        // HBQ_*: a question or list the bot just sent, so the next message can be read as a reply
+  uint8_t legend;                         // the bush legend last asked about (index + 1), for "are they dangerous?"
+  uint32_t asked_ts, legend_ts;           // when (uptime seconds)
+  uint32_t topic_ts, mem_ts;              // UTC seconds of the newest chat topic and of 'mem', 0 = clock not set
+  uint16_t topic_tick, mem_tick;          // the same, when the clock is not set
 };
 static CtxPerson* g_ctx = NULL;   // CTX_PEOPLE entries, in PSRAM
 static int g_ctx_n = 0;

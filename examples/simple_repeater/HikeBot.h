@@ -4430,11 +4430,176 @@ static HB_NOINLINE int hikebotReplyInner(const HikeCtx* c, const char* text, cha
   return n;
 }
 
+// ---------------------------------------------------------------------------------------------------------------
+// direct answers: legends, yes-or-no safety questions, tips, and replies to what the bot just asked
+enum { HBQ_NONE = 0, HBQ_WALKED, HBQ_AFTER, HBQ_CAN };
+#define HBQ_FRESH_S 600
+static bool g_hb_plain = false;   // a direct answer: nothing is added after it
+
+static const char* const HB_LEGEND_KEYS[] = {"yowie;yowies", "drop bear;drop bears;dropbear;dropbears", "bunyip;bunyips",
+                                             "queensland tiger;queensland tigers;qld tiger;qld tigers;yarri"};
+static const char* const HB_LEGEND_SAFE[] = {
+  "No proof yowies exist, so they're not a known danger.",
+  "There's no proof drop bears exist, so they're not a known danger.",
+  "It's a creature of story, not a known danger.",
+  "No living one has been confirmed, so it's not a known danger."};
+
+struct HbYesNo { const char* keys; const char* answer; };
+static const HbYesNo HB_YESNO[] = {
+  {"snake;snakes", "Yes, some are venomous."},
+  {"dingo;dingoes;dingos", "Yes, they can be."},
+  {"spider;spiders", "Yes, some are."},
+  {"tick;ticks", "Yes, they can be."},
+  {"leech;leeches", "No, they're mostly just a nuisance."},
+  {"kangaroo;kangaroos", "Yes, they can be if crowded."},
+  {"magpie;magpies", "They can be, in swooping season."},
+  {"creek crossing;creek crossings;crossing creeks;flooded creek;flooded creeks", "Yes, they can be, especially after rain."}};
+
+// returns messages written, 0 = not one of these
+static HB_NOINLINE int hbDirect(const HikeCtx* c, CtxPerson* p, const char* text, const char* norm, const char* padded,
+                                uint32_t now, HbOut* o) {
+  if (hbInjury(padded)) return 0;
+  int words = hbWordCount(norm);
+  if (words == 0) return 0;
+
+  int legend = -1;
+  for (int i = 0; i < 4; i++) if (hbHas(padded, HB_LEGEND_KEYS[i])) legend = i;
+  bool named = legend >= 0;
+  if (!named && p->legend && now - p->legend_ts <= HBQ_FRESH_S && hbHas(padded, "they;it;them;one")) legend = p->legend - 1;
+  if (named) { p->legend = (uint8_t)(legend + 1); p->legend_ts = now; }
+  bool danger = hbHas(padded, "dangerous;danger;safe;harmful;aggressive;attack;attacks;bite;bites");
+  bool yesno = strncmp(norm, "are ", 4) == 0 || strncmp(norm, "is ", 3) == 0 || strncmp(norm, "do ", 3) == 0 ||
+               strncmp(norm, "does ", 5) == 0 || strncmp(norm, "can ", 4) == 0 || strncmp(norm, "will ", 5) == 0;
+
+  if (legend >= 0 && danger && words <= 8) { hbMsg(o, "%s", HB_LEGEND_SAFE[legend]); return o->n; }
+
+  if (legend == 0 && words <= 10) {   // yowie places
+    bool where = hbHas(padded, "where"), there = hbHas(padded, "are there;is there;any yowie;any yowies;been seen in;seen in");
+    if (where || there) {
+      const char* at = NULL;
+      if (hbHas(padded, "springbrook")) at = "Springbrook";
+      else if (hbHas(padded, "woodenbong")) at = "Woodenbong";
+      else if (hbHas(padded, "kilcoy")) at = "Kilcoy";
+      else if (hbHas(padded, "mulgowie")) at = "Mulgowie";
+      bool elsewhere = !at && there && hbHas(padded, "in;at;near;around") && !hbHas(padded, "around here;near here;in australia;in queensland;in qld;in nsw");
+      if (at) hbMsg(o, "There's no proof, but yowies have been reported around %s.", at);
+      else if (elsewhere) hbMsg(o, "I don't know of any yowie reports there.");
+      else hbMsg(o, "Yowies have been reported around Springbrook, Woodenbong, Kilcoy and Mulgowie.");
+      return o->n;
+    }
+  }
+
+  if (danger && yesno && words <= 6 && !hbHas(padded, "bit;bitten;me;my;what;how;if"))
+    for (unsigned i = 0; i < sizeof(HB_YESNO) / sizeof(HB_YESNO[0]); i++)
+      if (hbHas(padded, HB_YESNO[i].keys)) { hbMsg(o, "%s", HB_YESNO[i].answer); return o->n; }
+
+  if (hbSafetyWins(padded, false)) return 0;
+
+  if (words <= 6 && hbHas(padded, "hiking tips;hiking tip;hike tips;walking tips;bushwalking tips;tips for hiking;hiking advice;any tips;give me a tip")) {
+    hbMsg(o, "Tell someone your plan, carry plenty of water, wear good shoes, pack a torch and first aid, and be back before dark.");
+    return o->n;
+  }
+
+  int asked = (p->asked_q && now - p->asked_ts <= HBQ_FRESH_S) ? p->asked_q : HBQ_NONE;
+  bool question = strchr(text, '?') != NULL;
+  if (asked == HBQ_WALKED && !question && words <= 8 && !hbHas(padded, "remind;timer;starting;finished;left;until")) {
+    bool num = false, unit = false;
+    for (const char* q = norm; *q; q++) if (*q >= '0' && *q <= '9') num = true;
+    unit = strstr(norm, "hour") || strstr(norm, "hr") || strstr(norm, "min");
+    if ((num && unit) || hbHas(padded, "all day;all morning;an hour;half an hour;a while;not long;just started")) {
+      hbMsg(o, "Nice effort. Have you had a drink and a snack lately?");
+      return o->n;
+    }
+  }
+  if (asked == HBQ_AFTER && !question && words <= 6 && hbHas(padded, "peace;quiet;peace and quiet;fresh air;views;a view;exercise;calm")) {
+    hbMsg(o, "That's a good thing to be after. The bush is great for it.");
+    return o->n;
+  }
+  if (asked == HBQ_CAN && (strcmp(norm, "more") == 0 || strcmp(norm, "tell me more") == 0)) {
+    hbMsg(o, "I can also time your walk (say 'I am starting now') and remind you ('remind me at 10am to pack').");
+    return o->n;
+  }
+  return 0;
+}
+
+// what the bot has just said, so the reply to it is understood
+static void hbNoteAsked(const HikeCtx* c, CtxPerson* p, char out[][BOT_MSG_MAX + 1], int n, uint32_t now) {
+  p->asked_q = HBQ_NONE;
+  for (int i = 0; i < n; i++) {
+    if (strstr(out[i], "How long have you been walking")) p->asked_q = HBQ_WALKED;
+    else if (strstr(out[i], "What are you after")) p->asked_q = HBQ_AFTER;
+    else if (strstr(out[i], "I help with trails (try")) p->asked_q = HBQ_CAN;
+    if (strstr(out[i], "How are you") && c->now_utc) p->how_day = (uint16_t)(c->now_utc / 86400UL + 1);   // don't ask again today
+  }
+  p->asked_ts = now;
+}
+
+// "what are you after? how is your battery?": each question gets its own answer. Returns 0 if it is not that.
+static HB_NOINLINE int hbEachQuestion(const HikeCtx* c, const char* text, char out[][BOT_MSG_MAX + 1]) {
+  static char part[2][CHAT_TEXT_MAX + 1];
+  static char tmp[BOT_Q_MAX][BOT_MSG_MAX + 1];
+  const char* q1 = strchr(text, '?');
+  if (!q1 || !q1[1]) return 0;
+  static char norm[CHAT_WORK_MAX], padded[CHAT_WORK_MAX + 4];
+  chatNorm(text, norm, sizeof(norm));
+  snprintf(padded, sizeof(padded), " %s ", norm);
+  if (hbInjury(padded) || hbSafetyWins(padded, false)) return 0;
+  const char* s2 = q1 + 1;
+  while (*s2 == ' ' || *s2 == '!') s2++;
+  int l1 = (int)(q1 - text) + 1, l2 = (int)strlen(s2);
+  if (l1 > CHAT_TEXT_MAX || l2 > CHAT_TEXT_MAX || l2 == 0) return 0;
+  snprintf(part[0], sizeof(part[0]), "%.*s", l1, text);
+  snprintf(part[1], sizeof(part[1]), "%s", s2);
+  for (int i = 0; i < 2; i++) {
+    chatNorm(part[i], norm, sizeof(norm));
+    if (hbWordCount(norm) < 3 || !chatIsQuestion(part[i], norm)) return 0;
+  }
+  HikeCtx one = *c;
+  one.wiki_ok = false;   // one lookup can't cover two questions
+  int n = 0;
+  for (int i = 0; i < 2; i++) {
+    int k = hikebotReplyInner(&one, part[i], tmp);
+    for (int j = 0; j < k && n < BOT_Q_MAX; j++) snprintf(out[n++], BOT_MSG_MAX + 1, "%s", tmp[j]);
+  }
+  c->wants_wiki = false;
+  c->wiki_more = false;
+  return n;
+}
+
 // the entry point. Remembers what kind of thing the bot said last (a question, a tip, a joke ...), so a short reply to it ("yes", "lol",
 // "why", "good, and you?") is answered to fit. chatbotReply does that for its own replies; every other reply is noted here.
 static HB_NOINLINE int hikebotReplyNoted(const HikeCtx* c, const char* text, char out[][BOT_MSG_MAX + 1]) {
   uint16_t t0 = g_chat_tick;
-  int n = hikebotReplyInner(c, text, out);
+  g_hb_plain = false;
+  CtxPerson* me = NULL;
+  uint32_t now = c->self.have ? c->self.uptime_s : c->now_utc;
+  int n = 0;
+  if (!c->test_only && !c->calc_only) {
+    static char norm[CHAT_WORK_MAX], padded[CHAT_WORK_MAX + 4];
+    chatNorm(text, norm, sizeof(norm));
+    snprintf(padded, sizeof(padded), " %s ", norm);
+    char who[CHAT_NAME_MAX + 8];
+    chatCleanName(c->sender, c->slen, who);
+    me = ctxPerson(chatHash(who, (int)strlen(who)));
+    HbOut o;
+    o.out = out;
+    o.n = 0;
+    int prefix = (int)strlen(c->node_name) + 2;
+    o.budget = BOT_MSG_MAX - (prefix > 39 ? 39 : prefix);
+    if (o.budget > BOT_TEXT_MAX) o.budget = BOT_TEXT_MAX;
+    c->wiki_q[0] = 0;
+    c->wiki_more = false;
+    n = hbDirect(c, me, text, norm, padded, now, &o);
+    if (n > 0) {
+      g_hb_plain = true;
+      g_chat_joke[0] = 0;
+      me->seen_at = now;
+    } else {
+      n = hbEachQuestion(c, text, out);
+    }
+  }
+  if (n <= 0) n = hikebotReplyInner(c, text, out);
+  if (me) hbNoteAsked(c, me, out, n, now);
   if (n > 0 && !c->test_only && !c->calc_only && g_chat_tick == t0) {
     char name[CHAT_NAME_MAX + 8];
     chatCleanName(c->sender, c->slen, name);
@@ -4493,7 +4658,7 @@ static HB_NOINLINE int hikebotReply(const HikeCtx* c, const char* text, char out
   if (q != LCQ_NONE) me->pend = LCG_NONE;        // the answer already says how long it has been
   bool practical = (was.ask != 0 && was.ask != HA_HOWWAS && me->turns > 1) || (was.ask == HA_FINISH) || is->ask == HA_FINISH || was.t_start != is->t_start || was.t_mid != is->t_mid || reminders != remindCount() ||
                    hbHas(padded, "remind;reminder;reminders;timer;finished;starting;setting off;heading out;back at;made it");
-  if (urgent || practical) return n;
+  if (urgent || practical || g_hb_plain) return n;
 
   uint32_t other = 0;
   bool has_other = lcOther(me, &other);
@@ -4514,6 +4679,7 @@ static HB_NOINLINE int hikebotReply(const HikeCtx* c, const char* text, char out
     if (topic != SELF_LONELY) return n;
   }
 
+  if (topic != SELF_LONELY && n > 1) return n;   // an answer of several messages gets no extra line
   if (topic == SELF_LONELY && n < BOT_Q_MAX) {   // neighbours were answered above: now people
     if (has_other) {
       lcDur(now - other, d, sizeof(d));

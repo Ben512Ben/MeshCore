@@ -48,10 +48,10 @@ static uint32_t cmdbotNow() {
 #define BLOCK_NOTICE_GAP_MS (60UL * 60UL * 1000UL)  // at most one auto-block notice per hour
 #define SLEEP_MSG_WAIT_MS 150000                  // sleep waits at most this long for queued channel messages
 #define REBOOT_WAIT_MS    20000UL                 // item 46: a channel 'reboot' restarts after its reply has gone out, or after this at the latest
-#define BOT_FIRST_MIN_MS  3000                    // trail bot: first reply 3 to 15 s after the request ...
-#define BOT_FIRST_MAX_MS  15000
-#define BOT_GAP_MS        10000                   //   ... then 10 s between the messages of one answer
-#define BOT_USER_COOLDOWN_MS 10000                //   ... and one person gets no new answer for 10 s after their last message
+#define BOT_FIRST_MIN_MS  2000                    // trail bot: first reply 2 to 10 s after the request ...
+#define BOT_FIRST_MAX_MS  10000
+#define BOT_GAP_MS        5000                    //   ... then 5 s between the messages of one answer
+#define BOT_USER_COOLDOWN_MS 5000                 //   ... and one person gets no new answer for  5 s after their last message
 #define TX_QUIET_MS       6000                    // radio never goes to sleep until this long after the last queued send
 #define STAGGER_BASE_S    112                     // reply delay of a sleep command sent to 'all': 112 s at 0 hops ...
 #define STAGGER_STEP_S    10                      //   ... 10 s less per hop ...
@@ -2818,8 +2818,8 @@ void MyMesh::botQueueDropChannel(uint8_t ch_lo, uint8_t ch_hi) {
   bot_ans_n = (uint8_t)dst_ans;
 }
 
-// an answer of n messages was just written at bot_q[bot_q_n]: queue it. `spread` = first reply 3 to 15 s from now (random, so bot
-// repeaters do not collide); an answer queued behind others just follows them at the normal 10 s gap.
+// an answer of n messages was just written at bot_q[bot_q_n]: queue it. `spread` = first reply 2 to 10 s from now (random, so bot
+// repeaters do not collide); an answer queued behind others just follows them at the normal 5 s gap.
 void MyMesh::botCommit(uint8_t ch, uint16_t who, int n, bool spread) {
   bool was_empty = bot_q_n == 0;
   bot_ans_len[bot_ans_n] = (uint8_t)n;
@@ -2829,7 +2829,7 @@ void MyMesh::botCommit(uint8_t ch, uint16_t who, int n, bool spread) {
   bot_q_n = (uint8_t)(bot_q_n + n);
   if (was_empty) {
     unsigned long at = futureMillis(spread ? getRNG()->nextInt(BOT_FIRST_MIN_MS, BOT_FIRST_MAX_MS + 1) : 0);
-    // never closer than the 10 s gap to the previous message
+    // never closer than the 5 s gap to the previous message
     if (!millisHasNowPassed(bot_next_send_at) && (long)(bot_next_send_at - at) > 0) at = bot_next_send_at;
     bot_next_send_at = at;
   }
@@ -8338,7 +8338,7 @@ void MyMesh::remindService() {
       int prefix = (int)strlen(_prefs.node_name) + 2;   // the channel shows "<node name>: <text>"
       if (prefix > 39) prefix = 39;
       remindFormat(&it, now, BOT_MSG_MAX - prefix, bot_q[bot_q_n], sizeof(bot_q[0]));
-      botCommit(BOT_CH_BOT, 0, 1, false);   // nobody asked just now: no cooldown, and no random 3 to 15 s delay
+      botCommit(BOT_CH_BOT, 0, 1, false);   // nobody asked just now: no cooldown, and no random 2 to 10 s delay
     }
   } else if (act == RS_WAKE) {
     rem_back_at = sleep_wake_at;   // the normal wake time: restored when the reminder has gone out

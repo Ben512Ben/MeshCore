@@ -381,6 +381,13 @@ static bool chatPick(const char* list, uint8_t* cyc, uint32_t seed, const char* 
 
 static inline char chatLow(char c) { return (c >= 'A' && c <= 'Z') ? (char)(c + 32) : c; }
 
+// old topics are not brought up again
+#define CHAT_TOPIC_S 600
+static inline bool chatRecent(uint32_t ts, uint16_t tick, uint32_t now_utc) {
+  if (now_utc != 0 && ts != 0) return now_utc >= ts && now_utc - ts <= CHAT_TOPIC_S;
+  return (uint16_t)(g_chat_tick - tick) <= 6;
+}
+
 // what kind of thing is this reply? Looks at the last sentence of it.
 static int chatKindOfText(const char* s) {
   int n = (int)strlen(s);
@@ -589,7 +596,7 @@ static int chatbotReply(const char* sender, int slen, const char* text, int budg
     if (!ok && prio < 90 && prio != 38 && recent && who->last_hash == h) {
       ok = chatPick(CHAT_REPEAT, &g_chat_rep_cyc, seed, name, none, none, none, buf, sizeof(buf));
       if (ok) best = -1;
-    } else if (!ok && prio < 20 && who->mem[0] && (seed & 1)) {   // nothing much matched: go back to something they said
+    } else if (!ok && prio < 20 && who->mem[0] && (seed & 1) && chatRecent(who->mem_ts, who->mem_tick, now_utc)) {   // nothing much matched: go back to something they said
       ok = chatPick(CHAT_MEMORY, &g_chat_mem_cyc, seed, name, none, none, who->mem, buf, sizeof(buf));
       if (ok) { who->mem[0] = 0; best = -1; }
     }
@@ -604,11 +611,14 @@ static int chatbotReply(const char* sender, int slen, const char* text, int budg
       chatReflect(cap_raw, cap, sizeof(cap));
       snprintf(amp_raw, sizeof(amp_raw), "%s%s%s", best_key, cap_raw[0] ? " " : "", cap_raw);
       chatReflect(amp_raw, amp, sizeof(amp));
-      snprintf(g_cf_t, sizeof(g_cf_t), "%s", who->topics[0] && CHAT_RULES[who->topics[0] - 1].label ? CHAT_RULES[who->topics[0] - 1].label : "");
+      snprintf(g_cf_t, sizeof(g_cf_t), "%s", who->topics[0] && chatRecent(who->topic_ts, who->topic_tick, now_utc) && CHAT_RULES[who->topics[0] - 1].label ? CHAT_RULES[who->topics[0] - 1].label : "");
       ok = chatPick(CHAT_RULES[best].replies, &g_chat_cyc[best], seed, name, cap, amp, who->mem, buf, sizeof(buf));
       if (ok && (CHAT_RULES[best].flags & CHAT_REMEMBER) && cap[0]) {   // keep it for later
         snprintf(who->mem, sizeof(who->mem), "%.*s", CTX_MEM_LEN - 1, amp);
+        who->mem_ts = now_utc;
+        who->mem_tick = g_chat_tick;
       }
+      if (ok && CHAT_RULES[best].label) { who->topic_ts = now_utc; who->topic_tick = g_chat_tick; }
       if (ok && CHAT_RULES[best].label && (who->topics[0] != best + 1)) {   // the last few topics, newest first
         who->topics[2] = who->topics[1];
         who->topics[1] = who->topics[0];
@@ -620,7 +630,11 @@ static int chatbotReply(const char* sender, int slen, const char* text, int budg
       best = -1;
       // nothing fits. Not a question: sometimes go back to what they were talking about. A question: say honestly that it is not known.
       bool isq = chatIsQuestion(text, norm);
-      if (!isq && fresh && who->topics[0] && CHAT_RULES[who->topics[0] - 1].label && ((seed >> 4) & 1)) {
+      if (strcmp(norm, "more") == 0 || strcmp(norm, "tell me more") == 0) {
+        snprintf(buf, sizeof(buf), "That's all I had on that one.");
+        ok = true;
+      }
+      if (!isq && fresh && who->topics[0] && chatRecent(who->topic_ts, who->topic_tick, now_utc) && CHAT_RULES[who->topics[0] - 1].label && ((seed >> 4) & 1)) {
         snprintf(g_cf_t, sizeof(g_cf_t), "%s", CHAT_RULES[who->topics[0] - 1].label);
         ok = chatPick(CHAT_BACK, &g_chat_back_cyc, seed, name, none, none, none, buf, sizeof(buf));
       }
