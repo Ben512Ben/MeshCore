@@ -107,12 +107,22 @@ void Dispatcher::loop() {
 
       _radio->onSendFinished();
       logTx(outbound, 2 + outbound->getPathByteLen() + outbound->payload_len);
+      bool other_side_due = false;
+      if (_radio->isHopping()) {
+        outbound->tx_mask &= ~(1 << _tx_side);
+        other_side_due = outbound->tx_mask != 0;
+      }
       if (outbound->isRouteFlood()) {
         n_sent_flood++;
       } else {
         n_sent_direct++;
       }
-      releasePacket(outbound);  // return to pool
+      if (other_side_due) {   // same packet again on the other side, after a short staggered wait
+        outbound->tx_tries = 0;
+        _mgr->queueOutbound(outbound, outbound->tx_pri, futureMillis(getCrossSideDelay(_ms->getMillis() - outbound_start)));
+      } else {
+        releasePacket(outbound);  // return to pool
+      }
       outbound = NULL;
     } else if (millisHasNowPassed(outbound_expiry)) {
       MESH_DEBUG_PRINTLN("%s Dispatcher::loop(): WARNING: outbound packed send timed out!", getLogDateTime());
@@ -199,6 +209,10 @@ void Dispatcher::checkRecv() {
       logRxRaw(_radio->getLastSNR(), _radio->getLastRSSI(), raw, len);
 
       pkt = _mgr->allocNew();
+      if (pkt != NULL) {
+        pkt->side = _radio->getRxSide();
+        pkt->tx_mask = pkt->tx_pri = pkt->tx_tries = pkt->own = 0;
+      }
       if (pkt == NULL) {
         MESH_DEBUG_PRINTLN("%s Dispatcher::checkRecv(): WARNING: received data, no unused packets available!", getLogDateTime());
       } else {
@@ -259,7 +273,9 @@ void Dispatcher::checkRecv() {
 }
 
 void Dispatcher::processRecvPacket(Packet* pkt) {
+  _ctx_side = pkt->side;
   DispatcherAction action = onRecvPacket(pkt);
+  _ctx_side = 0;
   if (action == ACTION_RELEASE) {
     _mgr->free(pkt);
   } else if (action == ACTION_MANUAL_HOLD) {
@@ -268,6 +284,7 @@ void Dispatcher::processRecvPacket(Packet* pkt) {
     uint8_t priority = (action >> 24) - 1;
     uint32_t _delay = action & 0xFFFFFF;
 
+    pkt->tx_pri = priority;
     _mgr->queueOutbound(pkt, priority, futureMillis(_delay));
   }
 }
@@ -305,9 +322,41 @@ void Dispatcher::checkSend() {
   cad_busy_start = 0;  // reset busy state
 
   outbound = _mgr->getNextOutbound(_ms->getMillis());
+  if (outbound && _radio->isHopping()) {
+    if (outbound->tx_mask == 0) {   // our own packet: floods go to both sides, the rest back where the request came from
+      outbound->tx_mask = outbound->isRouteFlood() ? 3 : (1 << outbound->side);
+      outbound->own = 1;
+    }
+    _tx_side = (outbound->tx_mask & (1 << outbound->side)) ? outbound->side : (outbound->side ^ 1);
+    bool can_send = _radio->selectTxSide(_tx_side);
+    if (!can_send && (outbound->tx_mask & (1 << (_tx_side ^ 1)))) {   // held: send the side we can first
+      _tx_side ^= 1;
+      can_send = _radio->selectTxSide(_tx_side);
+    }
+    if (!can_send && _mgr->getFreeCount() < 8) {   // don't let waiting packets starve reception
+      _mgr->free(outbound);
+      outbound = NULL;
+      return;
+    }
+    bool busy = can_send && outbound->tx_tries < 20 && _radio->isTxSideBusy();
+    if (!can_send || busy) {
+      if (busy) outbound->tx_tries++;
+      _mgr->queueOutbound(outbound, outbound->tx_pri, futureMillis(busy ? getCADFailRetryDelay() : 500));
+      outbound = NULL;
+      return;
+    }
+  } else if (outbound && outbound->tx_mask != 0 && !(outbound->tx_mask & 1)) {
+    _mgr->free(outbound);   // was only due on the bridge side, and the bridge is now off
+    outbound = NULL;
+  }
   if (outbound) {
     int len = 0;
     uint8_t raw[MAX_TRANS_UNIT];
+
+    // the bridge may relabel the region for this side only: restored once the bytes are built
+    uint8_t header = outbound->header;
+    uint16_t codes[2] = { outbound->transport_codes[0], outbound->transport_codes[1] };
+    if (_radio->isHopping()) prepareForSide(outbound, _tx_side);
 
     raw[len++] = outbound->header;
     if (outbound->hasTransportCodes()) {
@@ -323,6 +372,9 @@ void Dispatcher::checkSend() {
       outbound = NULL;
     } else {
       memcpy(&raw[len], outbound->payload, outbound->payload_len); len += outbound->payload_len;
+      outbound->header = header;
+      outbound->transport_codes[0] = codes[0];
+      outbound->transport_codes[1] = codes[1];
 
       uint32_t max_airtime = _radio->getEstAirtimeFor(len)*3/2;
       outbound_start = _ms->getMillis();
@@ -360,6 +412,8 @@ Packet* Dispatcher::obtainNewPacket() {
   } else {
     pkt->payload_len = pkt->path_len = 0;
     pkt->_snr = 0;
+    pkt->side = _ctx_side;
+    pkt->tx_mask = pkt->tx_pri = pkt->tx_tries = pkt->own = 0;
   }
   return pkt;
 }
@@ -373,6 +427,7 @@ void Dispatcher::sendPacket(Packet* packet, uint8_t priority, uint32_t delay_mil
     MESH_DEBUG_PRINTLN("%s Dispatcher::sendPacket(): ERROR: invalid packet... path_len=%d, payload_len=%d", getLogDateTime(), (uint32_t) packet->path_len, (uint32_t) packet->payload_len);
     _mgr->free(packet);
   } else {
+    packet->tx_pri = priority;
     _mgr->queueOutbound(packet, priority, futureMillis(delay_millis));
   }
 }

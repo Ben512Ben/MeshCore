@@ -49,6 +49,12 @@ public:
   uint8_t path[MAX_PATH_SIZE];
   uint8_t payload[MAX_PACKET_PAYLOAD];
   int8_t _snr;
+  // two-setting bridge (not sent over the air). Reset by Dispatcher for every new packet.
+  uint8_t side = 0;       // radio side it was heard on (0 = normal settings, 1 = bridge settings)
+  uint8_t tx_mask = 0;    // sides still to send on (bit per side), 0 = not decided yet
+  uint8_t tx_pri = 0;     // queue priority, kept so the packet can be re-queued
+  uint8_t tx_tries = 0;   // times deferred because the channel was busy
+  uint8_t own = 0;        // 1 = created by this node (not being repeated)
 
   /**
    * \brief calculate the hash of payload + type

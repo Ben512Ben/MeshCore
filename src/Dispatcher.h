@@ -16,6 +16,11 @@ public:
   virtual unsigned long getMillis() = 0;
 };
 
+struct RadioCfg {
+  float freq, bw;
+  uint8_t sf, cr;
+};
+
 /**
  * \brief  Abstraction of this device's packet radio.
 */
@@ -78,6 +83,15 @@ public:
 
   virtual float getLastRSSI() const { return 0; }
   virtual float getLastSNR() const { return 0; }
+
+  // two-setting hopping (the bridge). Radios that don't implement it return false from startHopping()
+  virtual bool startHopping(const RadioCfg& home, const RadioCfg& other) { return false; }
+  virtual void stopHopping() { }
+  virtual bool isHopping() const { return false; }
+  virtual uint8_t getRxSide() const { return 0; }          // side the last packet was received on
+  virtual bool selectTxSide(uint8_t side) { return true; } // false = held on the other side for now
+  virtual bool isTxSideBusy() { return false; }            // listen-before-talk, after selectTxSide()
+  virtual void holdSide(uint8_t side, uint32_t millis) { } // stop hopping on one side for a while
 };
 
 /**
@@ -137,6 +151,11 @@ protected:
   Radio* _radio;
   MillisecondClock* _ms;
   uint16_t _err_flags;
+  uint8_t _ctx_side = 0;   // side of the packet being processed (replies go back the same way)
+  uint8_t _tx_side = 0;    // side of the current transmission
+
+  virtual void prepareForSide(Packet* packet, uint8_t side) { }
+  virtual uint32_t getCrossSideDelay(uint32_t airtime) { return 100 + airtime; }
 
   Dispatcher(Radio& radio, MillisecondClock& ms, PacketManager& mgr)
     : _radio(&radio), _ms(&ms), _mgr(&mgr)
