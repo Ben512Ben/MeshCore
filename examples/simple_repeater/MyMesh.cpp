@@ -489,6 +489,10 @@ bool MyMesh::allowPacketForward(const mesh::Packet *packet) {
       bridge_blocked++;
       return false;
     }
+    if (packet->getPayloadType() == PAYLOAD_TYPE_ADVERT && !packet->rx_quiet) {   // busy: don't send it either side
+      bridge_adv_dropped++;
+      return false;
+    }
   } else if (chanAllowBlocks(packet)) return false;   // channel is not on the chanallow whitelist
   if (packet->isRouteFlood() && blockHopCheck(packet)) return false;   // first relay is on the blockhop list
   if (packet->isRouteFlood()
@@ -537,8 +541,8 @@ void MyMesh::logRxRaw(float snr, float rssi, const uint8_t raw[], int len) {
 void MyMesh::logRx(mesh::Packet *pkt, int len, float score) {
   if (bridge_on) {
     bridge_rx[pkt->side & 1]++;
+    pkt->rx_quiet = millis() - bridge_active_ms >= BRIDGE_QUIET_MS && _mgr->getOutboundTotal() == 0;
     bridge_active_ms = millis();
-    bridgeHeard(pkt);
   }
 #ifdef WITH_BRIDGE
   if (_prefs.bridge_pkt_src == 1) {
@@ -2339,6 +2343,8 @@ void MyMesh::formatStatus(char* reply) {
   snprintf(&reply[pos], CLI_REPLY_MAX - pos, ", cycle %s, auto %s, blocked %d, key %s, hops %s, up %s",
            cycle_active ? "on" : "off", sleep_auto_enabled ? "on" : "off", blocked,
            chan_key_set ? "set" : "not set", hops, upstr);
+  size_t n = strlen(reply);
+  snprintf(&reply[n], CLI_REPLY_MAX - n, ", bridge %s", bridge_on ? "on" : "off");
 }
 
 void MyMesh::noteAutoBlock(const uint8_t* key, uint8_t len) {
@@ -3489,7 +3495,6 @@ void MyMesh::loop() {
 #endif
 
   mesh::Mesh::loop();
-  bridgeService();
 
   if (next_flood_advert && millisHasNowPassed(next_flood_advert)) {
     mesh::Packet *pkt = createSelfAdvert();

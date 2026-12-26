@@ -17,51 +17,9 @@ bool MyMesh::bridgeAllows(const mesh::Packet* packet) const {
   return false;
 }
 
-// called for a packet the normal rules have agreed to repeat
+// called for a packet the normal rules have agreed to repeat: floods go where heard, then the other side
 void MyMesh::bridgeRoute(mesh::Packet* pkt) {
-  if (!pkt->isRouteFlood()) return;
-  if (pkt->getPayloadType() != PAYLOAD_TYPE_ADVERT) {
-    pkt->tx_mask = 3;
-    return;
-  }
-  pkt->tx_mask = 1 << pkt->side;   // adverts: same side now, other side when quiet
-
-  uint8_t dest = pkt->side ^ 1;
-  int slot = -1, empty = -1, oldest = 0;
-  for (int i = 0; i < BRIDGE_ADVERTS; i++) {
-    HeldAdvert& a = held_adv[i];
-    if (!a.used) {
-      if (empty < 0) empty = i;
-      continue;
-    }
-    if (a.dest == dest && memcmp(a.payload, pkt->payload, PUB_KEY_SIZE) == 0) slot = i;   // same node: keep the latest
-    if (a.order < held_adv[oldest].order) oldest = i;
-  }
-  if (slot < 0) slot = empty >= 0 ? empty : oldest;
-
-  HeldAdvert& a = held_adv[slot];
-  a.used = true;
-  a.dest = dest;
-  a.order = ++bridge_adv_order;
-  a.header = pkt->header;
-  a.codes[0] = pkt->transport_codes[0];
-  a.codes[1] = pkt->transport_codes[1];
-  a.path_len = pkt->path_len;
-  memcpy(a.path, pkt->path, sizeof(a.path));
-  a.payload_len = pkt->payload_len;
-  memcpy(a.payload, pkt->payload, pkt->payload_len);
-}
-
-// another bridge got an advert we're holding across first: don't send it again
-void MyMesh::bridgeHeard(const mesh::Packet* pkt) {
-  if (pkt->getPayloadType() != PAYLOAD_TYPE_ADVERT) return;
-  for (int i = 0; i < BRIDGE_ADVERTS; i++) {
-    HeldAdvert& a = held_adv[i];
-    if (a.used && a.dest == pkt->side && a.payload_len == pkt->payload_len
-        && memcmp(a.payload, pkt->payload, a.payload_len) == 0) {
-      a.used = false;
-    }
-  }
+  if (pkt->isRouteFlood()) pkt->tx_mask = 3;
 }
 
 // random, so two bridges don't send their copies on top of each other
@@ -146,42 +104,6 @@ void MyMesh::handleBridgeRegion(const char* args, char* reply) {
   }
 }
 
-// releases one held advert, oldest first, when both sides have been quiet
-void MyMesh::bridgeService() {
-  if (!bridge_on) return;
-  unsigned long now = millis();
-  if (_mgr->getOutboundTotal() > 0 || _radio->isReceiving()) {
-    bridge_active_ms = now;
-    return;
-  }
-  if (now - bridge_active_ms < bridge_quiet_ms || now - bridge_release_ms < bridge_gap_ms) return;
-
-  int best = -1;
-  for (int i = 0; i < BRIDGE_ADVERTS; i++) {
-    if (held_adv[i].used && (best < 0 || held_adv[i].order < held_adv[best].order)) best = i;
-  }
-  if (best < 0) return;
-  mesh::Packet* p = obtainNewPacket();
-  if (p == NULL) return;
-
-  HeldAdvert& a = held_adv[best];
-  p->header = a.header;
-  p->transport_codes[0] = a.codes[0];
-  p->transport_codes[1] = a.codes[1];
-  p->path_len = a.path_len;
-  memcpy(p->path, a.path, sizeof(a.path));
-  p->payload_len = a.payload_len;
-  memcpy(p->payload, a.payload, a.payload_len);
-  p->side = a.dest ^ 1;   // where it came from, so it counts as crossing
-  p->tx_mask = 1 << a.dest;
-  getTables()->markSeen(p);   // so hearing it repeated doesn't bring it back across
-  a.used = false;
-  bridge_release_ms = now;
-  bridge_quiet_ms = BRIDGE_QUIET_MS + getRNG()->nextInt(0, 10000);
-  bridge_gap_ms = BRIDGE_GAP_MS + getRNG()->nextInt(0, 30000);
-  sendPacket(p, 3);
-}
-
 bool MyMesh::bridgeStart() {
   mesh::RadioCfg home = { _prefs.freq, _prefs.bw, _prefs.sf, _prefs.cr };
   return _radio->startHopping(home, bridge_cfg);
@@ -190,7 +112,6 @@ bool MyMesh::bridgeStart() {
 void MyMesh::bridgeStop() {
   bridge_on = false;
   _radio->stopHopping();
-  memset(held_adv, 0, sizeof(held_adv));
 }
 
 void MyMesh::bridgeAdminActivity() {
@@ -216,7 +137,10 @@ void MyMesh::handleBridgeCommand(const char* args, char* reply) {
     if (revert_radio_at) { strcpy(reply, "Err - tempradio is active"); return; }
     if (!bridgeStart()) { strcpy(reply, "Err - this radio can't bridge"); return; }
     bridge_on = true;
-    bridge_active_ms = bridge_release_ms = millis();
+    bridge_rx[0] = bridge_rx[1] = bridge_tx[0] = bridge_tx[1] = 0;   // 'bridge packets' counts this run only
+    bridge_blocked = bridge_adv_dropped = 0;
+    bridge_since_ms = uptime_millis;
+    bridge_active_ms = millis();
     bool home_ok = preambleFits(_prefs.sf, _prefs.bw, bridge_cfg.sf, bridge_cfg.bw);
     bool br_ok = preambleFits(bridge_cfg.sf, bridge_cfg.bw, _prefs.sf, _prefs.bw);
     snprintf(reply, 120, "OK - bridge on%s", home_ok && br_ok ? ""
@@ -284,6 +208,9 @@ void MyMesh::handleBridgeCommand(const char* args, char* reply) {
       strcpy(bridge_chan[free_slot], name);
       strcpy(reply, "OK - added");
     }
+  } else if (strcmp(args, "clear") == 0) {
+    memset(bridge_chan, 0, sizeof(bridge_chan));
+    strcpy(reply, "OK - added channels cleared");
   } else if (strcmp(args, "list") == 0) {
     int pos = snprintf(reply, 100, "Public%s", chan_key_set ? ", command channel" : "");
     for (int i = 0; i < BRIDGE_CHANNELS; i++) {
@@ -292,12 +219,17 @@ void MyMesh::handleBridgeCommand(const char* args, char* reply) {
       }
     }
   } else if (strcmp(args, "packets") == 0) {
-    int held = 0;
-    for (int i = 0; i < BRIDGE_ADVERTS; i++) held += held_adv[i].used ? 1 : 0;
-    snprintf(reply, 130, "%s. Normal rx %lu tx %lu, bridge rx %lu tx %lu, blocked %lu, adverts held %d",
-             bridge_on ? "on" : "off", (unsigned long)bridge_rx[0], (unsigned long)bridge_tx[0],
-             (unsigned long)bridge_rx[1], (unsigned long)bridge_tx[1], (unsigned long)bridge_blocked, held);
+    if (!bridge_on) { strcpy(reply, "Bridge not active"); return; }
+    unsigned long mins = (unsigned long)((uptime_millis - bridge_since_ms) / 60000ULL);
+    char up[24];
+    if (mins >= 1440) snprintf(up, sizeof(up), "%lud %luh %lum", mins / 1440, (mins / 60) % 24, mins % 60);
+    else if (mins >= 60) snprintf(up, sizeof(up), "%luh %lum", mins / 60, mins % 60);
+    else snprintf(up, sizeof(up), "%lum", mins);
+    snprintf(reply, 140, "Normal rx %lu tx %lu, bridge rx %lu tx %lu, blocked %lu, adverts dropped %lu, up %s",
+             (unsigned long)bridge_rx[0], (unsigned long)bridge_tx[0],
+             (unsigned long)bridge_rx[1], (unsigned long)bridge_tx[1], (unsigned long)bridge_blocked,
+             (unsigned long)bridge_adv_dropped, up);
   } else {
-    strcpy(reply, "Err - bridge on|off|radio|add|remove|list|region|packets");
+    strcpy(reply, "Err - bridge on|off|radio|add|remove|clear|list|region|packets");
   }
 }

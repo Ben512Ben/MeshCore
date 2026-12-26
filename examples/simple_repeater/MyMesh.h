@@ -93,9 +93,7 @@ struct NeighbourInfo {
 #define MAX_FILTER_KEYS 4       // extra read-only channel keys ('filterchan')
 #define BRIDGE_CHANNELS 5          // '#name' channels 'bridge add' can hold
 #define BRIDGE_REGIONS 5           // regions 'bridge region add' can hold
-#define BRIDGE_ADVERTS 30          // adverts held for the other side
-#define BRIDGE_QUIET_MS 30000UL    // both sides quiet this long before an advert is released
-#define BRIDGE_GAP_MS 30000UL      // minimum time between released adverts
+#define BRIDGE_QUIET_MS 30000UL    // adverts are only repeated after this long with nothing heard or sent
 #define BRIDGE_HOLD_MS 120000UL    // admin activity keeps the radio on that side this long
 #define RON_SNAPS 25            // radio-on snapshots kept: boot + one per hourly log moment (25 = exactly 24 h span)
 
@@ -186,25 +184,14 @@ class MyMesh : public mesh::Mesh, public CommonCLICallbacks {
   uint32_t chanallow_adv_dropped;   // flood adverts not relayed (item 36)
 
   // two-setting bridge (RAM only, off after every boot)
-  struct HeldAdvert {
-    bool used;
-    uint8_t dest;            // side it still has to be sent on
-    uint32_t order;          // age, for replacing the oldest
-    uint8_t header;
-    uint16_t path_len, payload_len;
-    uint16_t codes[2];
-    uint8_t path[MAX_PATH_SIZE];
-    uint8_t payload[MAX_PACKET_PAYLOAD];
-  };
-  HeldAdvert held_adv[BRIDGE_ADVERTS] = {};
   bool bridge_on = false;
   bool bridge_radio_set = false;
   mesh::RadioCfg bridge_cfg = {};
   char bridge_chan[BRIDGE_CHANNELS][32] = {};
   uint8_t bridge_chan_hash[BRIDGE_CHANNELS] = {};
-  uint32_t bridge_rx[2] = {}, bridge_tx[2] = {}, bridge_blocked = 0, bridge_adv_order = 0;
-  unsigned long bridge_active_ms = 0, bridge_release_ms = 0;
-  uint32_t bridge_quiet_ms = BRIDGE_QUIET_MS, bridge_gap_ms = BRIDGE_GAP_MS;   // re-randomised after each release
+  uint32_t bridge_rx[2] = {}, bridge_tx[2] = {}, bridge_blocked = 0, bridge_adv_dropped = 0;
+  uint64_t bridge_since_ms = 0;        // uptime_millis at the last 'bridge on'
+  unsigned long bridge_active_ms = 0;   // last time anything was heard or sent
   char bridge_region[BRIDGE_REGIONS][31] = {};   // for the bridge side, first one is used for relabelling
   TransportKey bridge_region_key[BRIDGE_REGIONS] = {};
   int bridge_num_regions = 0;
@@ -215,8 +202,6 @@ class MyMesh : public mesh::Mesh, public CommonCLICallbacks {
 
   bool bridgeAllows(const mesh::Packet* packet) const;
   void bridgeRoute(mesh::Packet* pkt);
-  void bridgeService();
-  void bridgeHeard(const mesh::Packet* pkt);
   bool bridgeStart();
   void bridgeStop();
   void bridgeAdminActivity();
