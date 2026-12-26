@@ -55,6 +55,7 @@ public:
   uint8_t tx_pri = 0;     // queue priority, kept so the packet can be re-queued
   uint8_t tx_tries = 0;   // times deferred because the channel was busy
   uint8_t own = 0;        // 1 = created by this node (not being repeated)
+  uint8_t rx_quiet = 0;   // set on receive: nothing else was going on just before it arrived
 
   /**
    * \brief calculate the hash of payload + type
