@@ -27,21 +27,22 @@ uint32_t MyMesh::getCrossSideDelay(uint32_t airtime) {
   return 100 + getRNG()->nextInt(0, 3 * airtime + 1);
 }
 
-// region codes for a flood copy about to go out on 'dest'
+// region codes for a flood copy about to go out on 'dest': the tag comes from that side's setting.
+// Bridge side: the 'bridge region' list. Normal side: the default region. Nothing set = unscoped.
 void MyMesh::prepareForSide(mesh::Packet* pkt, uint8_t dest) {
-  if (!bridge_on || bridge_num_regions == 0 || !pkt->isRouteFlood()) return;
+  if (!bridge_on || !pkt->isRouteFlood()) return;
   bool crossing = dest != pkt->side;
   if (!crossing && !(pkt->own && dest == 1)) return;   // repeating where heard: leave it alone
 
   const TransportKey* scope = NULL;   // NULL = unscoped
-  if (dest == 1) {
+  if (dest == 1 && bridge_num_regions > 0) {
     if (pkt->hasTransportCodes()) {
       for (int i = 0; i < bridge_num_regions; i++) {
         if (bridge_region_key[i].calcTransportCode(pkt) == pkt->transport_codes[0]) return;   // already a listed region
       }
     }
     scope = &bridge_region_key[0];
-  } else if (!default_scope.isNull()) {
+  } else if (dest == 0 && !default_scope.isNull()) {
     scope = &default_scope;
   }
 
