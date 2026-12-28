@@ -1,7 +1,6 @@
 #pragma once
 /*
- * Trail info bot logic (item 32). Pure functions: no mesh, radio or Arduino calls, so it can be tested on a PC
- * (tools/trailbot_test.cpp). MyMesh.cpp feeds it the text after the '!' and queues the replies it returns.
+ * Trail info bot logic (item 32). Pure functions: no mesh, radio or Arduino calls, so it can be tested on a PC MyMesh.cpp feeds it the text after the '!' and queues the replies it returns.
  *
  *   !<trail or alias>   -> "<Trail name>: <distance>, <time>, <grade>, <features>"
  *   !<town or alias>    -> the trail names in that town, as numbered messages "(1/2) !Name !Name ..."
@@ -217,7 +216,7 @@ static int trailbotLookup(const char* query, const char* node_name, char out[][B
   int prefix = (int)strlen(node_name) + 2;
   if (prefix > 39) prefix = 39;
   int budget = BOT_MSG_MAX - prefix;   // characters left for the text itself
-  if (budget > 130) budget = 130;
+  if (budget > 135) budget = 135;
 
   bool towns_only = false;   // "!trails <name>": never a trail
   if (strcmp(q, "trails") == 0) {   // the regions

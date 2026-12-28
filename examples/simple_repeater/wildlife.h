@@ -3,7 +3,7 @@
  * Wildlife library for the hike bot: local animals, plants and a short field guide for South East Queensland.
  *
  * Compiled into the firmware (flash, all const: no RAM). To change an entry, edit this file and rebuild.
- * Lookups are in WildBot.h; tools/check_wildlife.py checks the rules below.
+ * Lookups are in WildBot.h.
  *
  * Rules:
  *   - Plain ASCII. No double quotes or backslashes. An apostrophe in a name is fine.
@@ -413,7 +413,7 @@ static const Wild WILDLIFE[] = {
   {13, "Grey nurse shark", "grey nurse|grey nurse sharks", "A slow, toothy but placid shark that gathers at rocky reefs, including Julian Rocks in cooler months."},
   {13, "Leopard shark", "leopard sharks|zebra shark", "A spotted, gentle bottom-dwelling shark often seen resting on sand at Julian Rocks in summer."},
   {13, "Sharks", "shark|sharks", "Locals include bull sharks (rivers and coast), grey nurse, leopard and wobbegong sharks. Swim between the flags."},
-  {10, "Glow worms", "glow worm|glowworm|glowworms", "Fly larvae that glow blue-green to lure insects, in damp dark places like Natural Bridge. Best in warm, wet months."},
+  {10, "Glow worms", "glow worm|glowworm|glowworms", "Fly larvae that glow blue-green to lure insects, in damp dark places. Best in warm, wet months."},
   {10, "Fireflies", "firefly|lightning bug|lightning bugs", "Flashing beetles of damp forest edges on warm nights. Watch without torches."},
   {26, "Ghost fungus", "glow mushroom|glow mushrooms|glowing mushrooms|glowing fungi|glowing fungus", "A pale fungus on dead or living wood that glows faintly green at night. Poisonous: look only."},
   {26, "Luminous mycena", "mycena|green pepe|tiny glowing mushrooms", "Tiny rainforest fungi that glow on dead palm fronds and wood after summer rain. Turn torches off to see them."},

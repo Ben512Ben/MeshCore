@@ -6482,6 +6482,17 @@ void MyMesh::sleepOffCommand(const char* name) {
   snprintf(use->name, sizeof(use->name), "%s", name);
   use->deadline_ms = futureMillis(SLEEPOFF_WAIT_MS);
   use->quiet_until_ms = millis();   // the ledger may trigger the first send at once (sleepOffService)
+
+  // tell the person the request was received
+  uint32_t wi, since;
+  CbRep* r = cbFind(use->name);
+  char ok[CHAN_MSG_MAX + 1];
+  if (r != NULL && cbSleepState(r, cmdbotNow(), &wi, &since) != 0) {
+    snprintf(ok, sizeof(ok), "OK - I'll turn off %s's sleep cycle when it's awake", use->name);
+  } else {
+    snprintf(ok, sizeof(ok), "OK - %s's sleep cycle not known, will wait and see", use->name);
+  }
+  chanEnqueueSoon(ok);
 }
 
 void MyMesh::sleepOffSend(SleepOff* s) {

@@ -27,7 +27,7 @@ static const Landmark LANDMARKS[] = {
    "Mount Lindesay: a peak about 1,175 m high on the Qld and NSW border.~"
    "Its tiered summit is what's left of lava flows from the old Focal Peak volcano.", NULL},
   {"Mount Barney", "mount barney;mt barney",
-   "Mount Barney: twin granophyre peaks in the Scenic Rim. At 1,359 m, it's the second highest peak in South East Queensland.", "Yellow Pinch Lookout"},
+   "Mount Barney: twin granophyre peaks in the Scenic Rim. At 1,359 m, it's the second highest peak in South East Queensland.", "Mount Barney South Ridge"},
   {"Mount Maroon", "mount maroon;mt maroon",
    "Mount Maroon: a rugged volcanic peak near Mount Barney in the Scenic Rim, with steep rock faces.", "Mount Maroon Summit Track"},
   {"Currumbin Rock", "currumbin rock;elephant rock",

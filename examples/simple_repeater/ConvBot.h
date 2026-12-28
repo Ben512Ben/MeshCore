@@ -8,8 +8,8 @@
 // added repeater, or asks a trailbot repeater on the channel, and reports back with cvFailed / cvDone.
 //
 // It is rule based (the repeater has no language model): words and phrases, a typo allowed in words of 5+ letters, repeater
-// names matched whole, by their first word, or with one typo. Pure functions and RAM only, so it is tested on a PC
-// (tools/trailbot_tests/test_convbot.cpp).
+// names matched whole, by their first word, or with one typo. Pure functions and RAM only, so it can be tested
+// on a PC.
 //
 // Per person it remembers (until the topic changes): the repeater(s) and topic last talked about, a change waiting for "yes"
 // (dropped after CV_CONFIRM_S), a question about which of two similar names was meant, and a request that failed (so "yes" /

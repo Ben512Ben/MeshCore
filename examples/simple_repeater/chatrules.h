@@ -7,7 +7,7 @@
  *   keys      one or more keyword phrases separated by ';'. They match whole words anywhere in the message.
  *             The message is lowercased, punctuation and apostrophes are removed, and contractions are expanded
  *             first ("I'm" becomes "i am", "can't" becomes "cannot", "mum" becomes "mother"), so keys are written
- *             in that form: lowercase letters, digits and single spaces only. tools/chatbot_test checks this.
+ *             in that form: lowercase letters, digits and single spaces only.
  *   priority  the matching rule with the highest score wins. Score = priority x 100, plus a little for how many WORDS the matched
  *             phrase has (a whole phrase beats one word) and how many of the rule's keys matched (ties: the earlier rule).
  *             A single word key also matches its plural or singular ("knee" matches "knees"). 100 = emergency,

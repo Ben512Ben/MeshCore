@@ -1,6 +1,6 @@
 #pragma once
 // ---------------------------------------------------------------------------------------------------------------
-// ClockGuard.h - keeps the trail bot's clock honest (pure logic, no Arduino: tested on a PC, tools/trailbot_tests).
+// ClockGuard.h - keeps the trail bot's clock honest (pure logic, no Arduino).
 //
 // Why: the trail bot stamps the <...> commands it relays with its own clock. A repeater that sees such a stamp more than 5 minutes
 // ahead of its own clock sets its clock to it (item 44), and every repeater only accepts a command whose stamp is newer than the last

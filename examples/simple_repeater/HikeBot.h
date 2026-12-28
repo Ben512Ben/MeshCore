@@ -1,7 +1,7 @@
 #pragma once
 /*
  * Hiking bot: the one place every '!' message goes. Pure functions: no mesh, radio or Arduino calls, so it can be
- * tested on a PC (tools/hikebot_test.cpp). MyMesh.cpp passes it the text after the '!' and queues the replies.
+ * tested on a PC. MyMesh.cpp passes it the text after the '!' and queues the replies.
  *
  * In order:
  *   1. "!test" and "!ping": the signal report, plus a plain verdict, a tip when weak and a comparison with the
@@ -27,7 +27,7 @@
  *
  * Sky: moon phase, moonrise and moonset, and the next meteor shower are worked out from the clock (hbDoMoon, hbDoMeteors).
  *
- * Every message is at most the budget (130, or 150 minus the "<node name>: " prefix if less) and never starts with '!'.
+ * Every message is at most the budget (135, or 150 minus the "<node name>: " prefix if less) and never starts with '!'.
  */
 
 #include "BotContext.h"
@@ -50,12 +50,14 @@
 #include "CalcBot.h"
 #include "RemindBot.h"
 #include "LastChat.h"
+#include "Peaks.h"
+#include "RailTrail.h"
 
 #ifndef BOT_MSG_MAX
   #define BOT_MSG_MAX 150
 #endif
 #ifndef BOT_TEXT_MAX
-  #define BOT_TEXT_MAX 130   // the bot's own words; BOT_MSG_MAX includes "<node name>: "
+  #define BOT_TEXT_MAX 135   // the bot's own words; BOT_MSG_MAX includes "<node name>: "
 #endif
 #ifndef BOT_Q_MAX
   #define BOT_Q_MAX 4
@@ -2597,6 +2599,12 @@ static int hbJokeHint(HbCtx* H) {
 static HB_NOINLINE int hbChat(HbCtx* H, const char* text) {
   static char rep[BOT_MSG_MAX + 1];
   rep[0] = 0;
+  if (peakIsFactQuestion(text)) {   // asking for a fact the bot does not have: say so, no small talk
+    char who[CHAT_NAME_MAX + 8];
+    chatCleanName(H->c->sender, H->c->slen, who);
+    hbMsg(&H->o, "Sorry %s, I don't know that one.", who);
+    return H->o.n;
+  }
   int n = chatbotReply(H->c->sender, H->c->slen, text, H->o.budget, H->c->seed, H->c->now_utc, rep, hbJokeHint(H));
   if (n <= 0 || rep[0] == 0) return H->o.n;
   hbMsg(&H->o, "%s", rep);
@@ -4342,6 +4350,16 @@ static HB_NOINLINE int hikebotReplyInner(const HikeCtx* c, const char* text, cha
   int prefix = (int)strlen(c->node_name) + 2;
   o.budget = BOT_MSG_MAX - (prefix > 39 ? 39 : prefix);
   if (o.budget > BOT_TEXT_MAX) o.budget = BOT_TEXT_MAX;
+
+  {   // rail trail sections, then peak heights: facts, so they come before follow-ups and small talk
+    static char fact[200];
+    if (glowAnswer(norm, id, now, fact, sizeof(fact)) || railAnswer(norm, id, now, fact, sizeof(fact)) || peakAnswer(norm, name, fact, sizeof(fact))) {
+      p->pending[0] = 0;
+      if (g_hike_ready) hikePersonFor(id, c->now_utc)->ask = HA_NONE;
+      hbMsg(&o, "%s", fact);
+      return o.n;
+    }
+  }
 
   static char r[CTX_Q_LEN];
   int how = ctxResolve(p, norm, now, r, sizeof(r));

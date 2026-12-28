@@ -2,7 +2,7 @@
 // ---------------------------------------------------------------------------------------------------------------
 // RemoteCli.h - remote management of STANDARD firmware repeaters from the command channel.
 //
-// Pure functions only (no Arduino, no radio): they can be tested on a PC (tools/trailbot_tests). The radio side (login,
+// Pure functions only (no Arduino, no radio): they can be tested on a PC. The radio side (login,
 // sending the command, receiving the reply) is in MyMesh.cpp ("poll bot" section).
 //
 // What is here:

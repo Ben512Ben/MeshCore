@@ -5,7 +5,7 @@
  *
  * Compiled into the firmware (flash). To change a trail, edit this file and rebuild.
  *
- * Rules (tools/check_trails.py checks them):
+ * Rules:
  *   - Names, aliases and info are plain ASCII (an apostrophe in a name is fine).
  *   - 'aliases' are other names people type, lowercase, separated by '|'. No apostrophes, no punctuation.
  *   - 'info' is "<distance>, <time>, <grade>, <features>". "<name>: <info>" must be 110 characters or fewer.
@@ -111,6 +111,11 @@ static const TrailTown TRAIL_TOWNS[] = {
   /* 49 */ {"Mount Jerusalem", "mt jerusalem|koonyum|koonyum range|mullumbimby", 7},
   /* 50 */ {"Burringbar", "mooball|mooball national park", 7},
   /* 51 */ {"Tyalgum", "brummies road", 7},
+  /* 52 */ {"Cleveland", "thornlands", 8},
+  /* 53 */ {"White Rock", "spring mountain|redbank plains|white rock spring mountain", 5},
+  /* 54 */ {"Kyogle", "toonumbar", 7},
+  /* 55 */ {"Ravensbourne", "ravensbourne np|ravensbourne national park", 6},
+  /* 56 */ {"Crows Nest", "crows nest np|crows nest national park", 6},
 };
 
 static const Trail TRAILS[] = {
@@ -375,6 +380,53 @@ static const Trail TRAILS[] = {
   {49, "Boogarem Falls", "boogarem falls|boogarem|koonyum lookout", "~5.3km, 1.5-2h, ungraded, waterfall, lookout"},
   {50, "Burringbar Mountain", "mount burringbar|mt burringbar", "3km return, ~2h, ungraded, steep, rainforest, views"},
   {51, "Brummies Lookout", "brummies|brummies lookout track", "7.7km return, 3-4.5h, ungraded, steep, lookout, Mt Warning views"},
+
+  // ---- more walks ----
+  {9, "Mount Hobwee Circuit", "mount hobwee|mt hobwee|hobwee", "18.2km circuit, 8h, Gr 4, rainforest summit, Antarctic beech"},
+  {9, "Mount Merino Track", "mount merino|mt merino|merino", "21.6km return, 7-8h, hard, rainforest, Antarctic beech"},
+  {49, "Jerusalem Mountain Walk", "jerusalem mountain", "~29km return from Mt Nardi, 10h, very long, overgrown"},
+  {14, "Mermaid Mountain Walk", "mermaid mountain|mt mermaid", "12.9km loop, ~4.5h, hard, steep loose gravel, no signs, take GPS, lake views"},
+  {17, "Mount Beerwah Summit", "mount beerwah|mt beerwah|beerwah summit", "2.8km return, 2-3h, Gr 5, very steep rock scramble"},
+  {14, "Mount D'Aguilar Summit", "mount daguilar|mt daguilar", "~6km return, 2-2.5h, hard, partly unmarked, rainforest"},
+  {14, "Tenison Woods Summit Walk", "tenison woods", "short uphill walk off Mount Glorious Road, rainforest, summit clearing"},
+  {8, "Mount Bithongabel Walk", "mount bithongabel|mt bithongabel|bithongabel", "12.6km return from O'Reilly's, Border Track, old beech trees"},
+  {35, "Spicers Peak Summit", "spicers peak summit", "~6km return, 6-7h, very hard, loose rock, scrambling"},
+  {36, "Wilsons Peak Climb", "wilsons peak|mount wilson", "6km, 5-6h, steep, follows the border fence"},
+  {12, "Mount Joyce Summit", "mount joyce|mt joyce", "~12km return, 4-5h, moderate to hard, starts at Wyaralong Dam"},
+  {25, "Blue Lagoon Track", "moreton blue lagoon", "500m return, 20min, easy, freshwater lake"},
+  {25, "The Desert Track", "desert track|moreton desert", "4km circuit, 2h, moderate, sand dune, many steps"},
+  {25, "Rous Battery Track", "rous battery", "9.8km one way, 3.5h, moderate, WW2 fort remains"},
+  {25, "Cape Moreton Walk", "cape moreton", "1.5km return, 1h, moderate, headland"},
+  {25, "Five Hills Lookout", "five hills", "1km return, 30min, moderate, lookout"},
+  {25, "Honeyeater Lake Walk", "honeyeater lake", "60m return, 5min, easy, lake"},
+  {25, "Telegraph Road Track", "telegraph road", "16km return, 6h, difficult, long walk"},
+  {24, "Brown Lake Park Walk", "brown lake walk", "250m, 12min, Gr 1, lake"},
+  {24, "Neembeeba Lookout Track", "neembeeba", "6km return, 1.5-2.5h, moderate, lookout"},
+  {24, "Flinders Beach Walk", "flinders beach", "7.1km one way, 3h, Gr 1, beach"},
+  {31, "Bongaree to Woorim Beach Walk", "red beach|bongaree to woorim", "8km one way, ungraded, sandy beach"},
+  {52, "Eddie Santagiuliana Way", "eddie santagiuliana", "8km return, easy, boardwalks, wetlands, bay glimpses"},
+  {53, "White Rock Trail", "white rock walk", "7km return, Gr 4, rock formations, no climbing on White Rock"},
+  {53, "Six Mile Creek Boardwalk", "six mile creek", "1.4km return, 30min, easy, boardwalk, blue gum forest"},
+  {53, "Little White Rock Trail", "little white rock", "600m return, easy to moderate, lookout"},
+  {53, "Gunpit Ridge Track", "gunpit ridge", "3.1km one way, Gr 4, climb, views to the city"},
+  {53, "Frilled Neck Lizard Circuit", "frilled neck lizard circuit", "2.5km return, moderate, bushland circuit"},
+  {32, "Mount Goolman Lookout", "goolman lookout", "1.6km return, lookout, Ivorys Rock views"},
+  {32, "Mount Catherine Trail", "mount catherine|mt catherine", "300m one way, 10min, rocky peak, Mount Blaine views"},
+  {55, "Cedar Block Circuit", "cedar block", "500m circuit, 15min, Gr 3, rainforest, signs"},
+  {55, "Ravensbourne Rainforest Circuit", "ravensbourne rainforest", "1.7km return, rainforest, birds"},
+  {55, "Buaraba Creek Walk", "buaraba creek|buaraba", "6.2km return, 2h, Gr 4, rainforest, creek, take water"},
+  {56, "Crows Nest Falls Lookout", "crows nest falls", "2.1km return, 45min, Gr 3, granite gorge, falls lookout"},
+  {37, "Nielsen Park Circuit", "nielsen park", "1.5km return, 45min, Gr 2, park circuit"},
+  {37, "Hell Hole Track", "hell hole|hell hole falls", "2.75km one way, 1h20, Gr 4, falls, take care"},
+  {37, "Spur Track", "toowoomba spur track", "340m one way, 15min, Gr 3, short link track"},
+  {47, "Pholis Gap Track", "pholis gap", "4km return, 1.5-2h, Gr 3, rainforest, Mt Warning views"},
+  {47, "Rocky Creek Dam Walk", "rocky creek dam", "2km one way, 45min, moderate, rainforest by the dam"},
+  {47, "Boggy Creek Walk", "boggy creek", "2km one way, 45min, rainforest, creek, leads to Minyon Falls"},
+  {54, "Murray Scrub Track", "murray scrub", "5.5km loop, 2-3h, Gr 3, rainforest, birds"},
+  {54, "Moore Park Walk", "moore park", "400m, 15min, black bean rainforest"},
+  {10, "Mount Barney South Ridge", "mt barney summit|south ridge|peasants ridge", "~16km return, 8-10h, Gr 5, very hard, East Peak summit"},
+  {10, "Mount May Summit", "mount may|mt may", "~9km return, ~5.5h, hard, summit views"},
+  {11, "Mount Superbus Summit", "mount superbus|mt superbus|superbus", "~10km return, hard, SEQ's highest peak"},
 };
 
 #define TRAIL_REGION_COUNT ((int)(sizeof(TRAIL_REGIONS) / sizeof(TRAIL_REGIONS[0])))

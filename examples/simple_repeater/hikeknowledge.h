@@ -1,7 +1,7 @@
 #pragma once
 /*
  * Hiking knowledge for the bot (HikeBot.h). Compiled into flash. To change what the bot says, edit this file and
- * rebuild; tools/hikebot_test checks the format and every message length.
+ * rebuild.
  *
  * A topic is: { keys, priority, text }
  *   keys      keyword phrases separated by ';' that match whole words anywhere in the message. The message is

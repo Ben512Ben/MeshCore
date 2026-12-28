@@ -1,7 +1,7 @@
 #pragma once
 /*
  * ELIZA-style chat engine for the bot channel (item 33). Pure functions: no mesh, radio or Arduino calls, so it can
- * be tested on a PC (tools/chatbot_test.cpp). HikeBot.h calls chatbotReply() for a '!' message it can not answer from the trail or hike knowledge.
+ * be tested on a PC. HikeBot.h calls chatbotReply() for a '!' message it can not answer from the trail or hike knowledge.
  *
  * What it does, in order:
  *   1. cleans the message (lowercase, no punctuation, contractions expanded, a few slang words fixed)
