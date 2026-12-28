@@ -2599,6 +2599,21 @@ static int hbJokeHint(HbCtx* H) {
 static HB_NOINLINE int hbChat(HbCtx* H, const char* text) {
   static char rep[BOT_MSG_MAX + 1];
   rep[0] = 0;
+  {   // just the name of a mountain
+    char low[96], about[160];
+    int k = 0;
+    for (const char* p = text; *p && k < 94; p++) {
+      char ch = (*p >= 'A' && *p <= 'Z') ? (char)(*p + 32) : *p;
+      if ((ch >= 'a' && ch <= 'z') || ch == ' ') low[k++] = ch;
+      else if (ch == '-') low[k++] = ' ';
+    }
+    while (k > 0 && low[k - 1] == ' ') k--;
+    low[k] = 0;
+    if (peakNamed(low, about, sizeof(about))) {
+      hbMsg(&H->o, "%s", about);
+      return H->o.n;
+    }
+  }
   if (peakIsFactQuestion(text)) {   // asking for a fact the bot does not have: say so, no small talk
     char who[CHAT_NAME_MAX + 8];
     chatCleanName(H->c->sender, H->c->slen, who);

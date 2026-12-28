@@ -21,7 +21,7 @@ static const PeakArea PEAK_AREAS[] = {
   {"Scenic Rim peaks", "in the Scenic Rim", "scenic rim;boonah;rathdowney;beaudesert;aratula;warwick;killarney;main range;mount barney;tamborine;tamborine mountain;oreillys;o reillys;binna burra;lamington;cunninghams gap;moogerah;moogerah peaks;spicers gap;queen mary falls",
    {"Mt Superbus 1375m", "Mt Barney 1359m", "Mt Roberts 1324m"}, "Mount Superbus Summit"},
   {"Gold Coast peaks", "on the Gold Coast", "gold coast;springbrook;nerang;mudgeeraba;burleigh;burleigh heads;currumbin;tallebudgera;bonogin;numinbah;southport;surfers paradise;robina;coolangatta;natural bridge;wongawallan;neranwood",
-   {"Mt Mumdjin 1031m", "Mt Thillinmam 970m", "Springbrook Mtn 960m"}, NULL},
+   {"Mt Mumdjin 1031m", "Mt Thillinmam 970m", "Springbrook Mtn 960m"}, "Best of All Lookout"},
   {"Near Nimbin", "near Nimbin", "nimbin;lismore;nightcap;nightcap range;whian whian",
    {"Mt Burrell 933m", "Mt Neville 919m", "Mt Nardi 812m"}, NULL},
   {"Northern Rivers peaks", "in the Northern Rivers", "tweed;tweed valley;murwillumbah;uki;tyalgum;kyogle;border ranges;northern rivers;byron bay;byron;mullumbimby;mount jerusalem;burringbar;mooball",
@@ -98,7 +98,7 @@ static const Peak PEAKS[] = {
   {"mitchell", "Mount Mitchell", 1168, "Mount Mitchell Track"},
   {"warning;wollumbin", "Mount Warning", 1157, NULL},
   {"bar mountain", "Bar Mountain", 1130, "Bar Mountain Circuit"},
-  {"mumdjin", "Mount Mumdjin", 1031, NULL},
+  {"mumdjin;mundjin", "Mount Mumdjin", 1031, "Best of All Lookout"},
   {"thillinmam", "Mount Thillinmam", 970, NULL},
   {"springbrook mountain", "Springbrook Mountain", 960, NULL},
   {"burrell", "Mount Burrell", 933, NULL},
@@ -149,8 +149,13 @@ static bool peakIsFactQuestion(const char* text) {
   return false;
 }
 
+static bool peakNamed(const char* q, char* out, int outsz);
+
 // q = the cleaned message (lowercase, no punctuation). true = out holds the reply.
 static bool peakAnswer(const char* q, const char* who, char* out, int outsz) {
+  // these names are otherwise taken for something else (the moon, Mount Greville, the beech tree)
+  if (peakHas(q, "mount moon;mt moon;mount neville;mt neville;nothofagus mountain;mount nothofagus;mt nothofagus") &&
+      peakNamed(q, out, outsz)) return true;
   bool high = peakHas(q, "highest;tallest;biggest");
   bool many = peakHas(q, "peaks;mountains;mounts;summits");
   bool one = peakHas(q, "peak;mountain;mount;summit");
@@ -169,15 +174,21 @@ static bool peakAnswer(const char* q, const char* who, char* out, int outsz) {
     int len;
     if (many) len = snprintf(out, outsz, "%s: %s, %s, %s", a->label, a->top[0], a->top[1], a->top[2]);
     else len = snprintf(out, outsz, "Highest peak %s: %s", a->where, a->top[0]);
-    // the walk is a bonus: for a single peak only when it goes up that one
+    // the walk is a bonus: a single peak shows its own walk
     const char* walk = a->walk;
-    if (!many && walk) {
-      char first[24];
-      snprintf(first, sizeof(first), "%s", a->top[0]);
-      char* sp = strrchr(first, ' ');
-      if (sp) *sp = 0;
-      const char* key = strrchr(first, ' ');
-      if (strstr(walk, key ? key + 1 : first) == NULL) walk = NULL;
+    if (!many) {
+      walk = NULL;
+      for (unsigned i = 0; i < sizeof(PEAKS) / sizeof(PEAKS[0]); i++) {
+        const char* last = strrchr(PEAKS[i].name, ' ');   // "Mount Barney" matches "Mt Barney 1359m"
+        const char* full = PEAKS[i].name;
+        if (strncmp(full, "Mount ", 6) == 0) full += 6;
+        else if (last && (strcmp(last, " Mountain") == 0 || strcmp(last, " Peak") == 0)) full = PEAKS[i].name;
+        char word[32];
+        snprintf(word, sizeof(word), "%s", full);
+        char* sp = strrchr(word, ' ');
+        if (sp && (strcmp(sp, " Mountain") == 0 || strcmp(sp, " Peak") == 0)) *sp = 0;
+        if (strstr(a->top[0], word)) { walk = PEAKS[i].walk; break; }
+      }
     }
     if (walk && len > 0 && len < outsz) snprintf(out + len, outsz - len, ". Walk: !%s", walk);
     return true;
@@ -198,6 +209,26 @@ static bool peakAnswer(const char* q, const char* who, char* out, int outsz) {
       snprintf(out, outsz, "Sorry %s, I don't have info on that mountain.", who);
       return true;
     }
+  }
+  return false;
+}
+
+// just a mountain's name ("mt mumdjin", "tell me about mount neville"). Used only when nothing else answered.
+static bool peakNamed(const char* q, char* out, int outsz) {
+  static const char* const lead[] = {"tell me about ", "what about ", "info on ", "about "};
+  for (unsigned i = 0; i < sizeof(lead) / sizeof(lead[0]); i++)
+    if (strncmp(q, lead[i], strlen(lead[i])) == 0) { q += strlen(lead[i]); break; }
+  if (strncmp(q, "the ", 4) == 0) q += 4;
+  if (strncmp(q, "mount ", 6) == 0) q += 6;
+  else if (strncmp(q, "mt ", 3) == 0) q += 3;
+  int len = (int)strlen(q);
+  for (unsigned i = 0; i < sizeof(PEAKS) / sizeof(PEAKS[0]); i++) {
+    int n = peakHas(q, PEAKS[i].keys);
+    const char* rest = q + n;
+    if (n == 0 || !(n == len || strcmp(rest, " mountain") == 0 || strcmp(rest, " peak") == 0)) continue;
+    int w = snprintf(out, outsz, "%s: %dm", PEAKS[i].name, PEAKS[i].m);
+    if (PEAKS[i].walk && w > 0 && w < outsz) snprintf(out + w, outsz - w, ". Walk: !%s", PEAKS[i].walk);
+    return true;
   }
   return false;
 }
