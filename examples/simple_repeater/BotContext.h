@@ -26,6 +26,15 @@ enum { FACT_NONE = 0, FACT_HEALTH, FACT_LIKE, FACT_OTHER };
 enum { CTXR_SAME = 0, CTXR_REWRITTEN, CTXR_REPLY, CTXR_WIKI_MORE, CTXR_SELF_WHY };
 
 struct CtxFact { uint8_t kind; char t[CTX_FACT_LEN]; };
+// last area, walk wishes, river and peak (Extras.h). -1 = none, once 'set'
+struct XMem {
+  uint8_t set;
+  int8_t town, region, river;
+  int16_t peak, peak2;
+  uint32_t place_at, river_at, peak_at;
+  char grade[10], size[8], feat[12], km[24];
+};
+
 struct CtxPerson {
   uint16_t id;
   uint8_t kind, alt_kind, asked;          // asked: a follow-up question was already asked in this conversation
@@ -53,6 +62,7 @@ struct CtxPerson {
   uint32_t asked_ts, legend_ts;           // when (uptime seconds)
   uint32_t topic_ts, mem_ts;              // UTC seconds of the newest chat topic and of 'mem', 0 = clock not set
   uint16_t topic_tick, mem_tick;          // the same, when the clock is not set
+  XMem x;
 };
 static CtxPerson* g_ctx = NULL;   // CTX_PEOPLE entries, in PSRAM
 static int g_ctx_n = 0;

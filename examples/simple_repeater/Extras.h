@@ -67,14 +67,14 @@ static const XCall XCALLS[] = {
 };
 #define XCALL_N ((int)(sizeof(XCALLS) / sizeof(XCALLS[0])))
 
-struct XMem { uint16_t id; int8_t town, region, river; int16_t peak, peak2; uint32_t place_at, river_at, peak_at; char grade[10], size[8], feat[12], km[24]; };
-static XMem g_xmem[12];
-static int g_xnext = 0;
+// kept in the one shared record per person (BotContext.h, PSRAM)
 static XMem* xMem(uint16_t id) {
-  for (int i = 0; i < 12; i++) if (g_xmem[i].id == id) return &g_xmem[i];
-  XMem* m = &g_xmem[g_xnext];
-  g_xnext = (g_xnext + 1) % 12;
-  *m = {id, -1, -1, -1, -1, -1, 0, 0, 0, "", "", "", ""};
+  XMem* m = &ctxPerson(id)->x;
+  if (!m->set) {
+    m->set = 1;
+    m->town = m->region = m->river = -1;
+    m->peak = m->peak2 = -1;
+  }
   return m;
 }
 #define X_FRESH 1800u
