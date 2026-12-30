@@ -53,10 +53,10 @@ static const WildGroup WILD_GROUPS[] = {
 static const WildCat WILD_CATS[] = {
   {"Mammals", "mammals|mammal|marsupials|marsupial", 0},   // 0
   {"Bats", "bats|bat|flying foxes|flying fox", 0},   // 1
-  {"Forest birds", "forest birds|rainforest birds|garden birds|bush birds|songbirds", 1},   // 2
+  {"Forest birds", "forest birds|rainforest birds|songbirds", 1},   // 2
   {"Parrots and pigeons", "parrots|parrot|cockatoos|pigeons|doves|rosellas", 1},   // 3
   {"Raptors and owls", "raptors|raptor|owls|owl|eagles|hawks|kites|birds of prey|night birds", 1},   // 4
-  {"Water birds", "water birds|waterbirds|shorebirds|shore birds|seabirds|sea birds|waders|coastal birds|ducks", 1},   // 5
+  {"Water birds", "water birds|waterbirds|shorebirds|shore birds|waders|coastal birds|ducks", 1},   // 5
   {"Snake types", "snake types|snake species|types of snakes|snake list|list of snakes", 0},   // 6
   {"Lizards and turtles", "lizards|lizard|reptiles|reptile|goannas|turtles|turtle|skinks", 0},   // 7
   {"Frogs", "frogs|frog|amphibians", 0},   // 8
@@ -80,6 +80,10 @@ static const WildCat WILD_CATS[] = {
   {"Fungi", "fungi|fungus|mushroom|mushrooms|toadstools", 3},   // 26
   {"Bush foods", "bush foods|bush food|bush tucker|native foods|native food", 2},   // 27
   {"Vines and epiphytes", "vines|vine|epiphytes|air plants", 2},   // 28
+  {"Garden birds", "garden birds|bush birds|backyard birds", 1},   // 29
+  {"Sea birds", "seabirds|sea birds|ocean birds", 1},   // 30
+  {"Weed vines", "weed vines|invasive vines", 2},   // 31
+  {"Small mammals", "small mammals|possums|gliders|possums and gliders", 0},   // 32
 };
 #define WILD_CAT_COUNT ((int)(sizeof(WILD_CATS) / sizeof(WILD_CATS[0])))
 
@@ -92,17 +96,17 @@ static const Wild WILDLIFE[] = {
   {0, "Red-legged pademelon", "pademelon|pademelons|red legged pademelon", "Small, stocky, rufous wallaby of rainforest edges. Shy; feeds at dawn and dusk."},
   {0, "Short-beaked echidna", "echidna|echidnas|spiny anteater|short beaked echidna", "Spiny and slow, digs for ants and termites. Watch from a distance and let it be."},
   {0, "Platypus", "platypuses|platypi", "Shy duck-billed swimmer of clean creeks, seen at dawn and dusk. Males have venomous spurs."},
-  {0, "Common brushtail possum", "brushtail possum|brushtail|possum|possums", "Grey with a bushy tail, noisy at night. Shelters in hollows. Please don't feed it."},
-  {0, "Common ringtail possum", "ringtail possum|ringtail|ringtail possums", "Small possum with a white-tipped tail it grips with. Builds ball nests in shrubs."},
-  {0, "Sugar glider", "sugar gliders", "Tiny glider with a dark back stripe. Glides between trees at night in family groups."},
-  {0, "Squirrel glider", "squirrel gliders", "Bigger than a sugar glider, with a bushy tail. Glides between hollow trees at night."},
-  {0, "Greater glider", "greater gliders", "Big, fluffy, nocturnal glider that eats gum leaves and needs old hollow trees. Threatened."},
+  {32, "Common brushtail possum", "brushtail possum|brushtail|possum|possums", "Grey with a bushy tail, noisy at night. Shelters in hollows. Please don't feed it."},
+  {32, "Common ringtail possum", "ringtail possum|ringtail|ringtail possums", "Small possum with a white-tipped tail it grips with. Builds ball nests in shrubs."},
+  {32, "Sugar glider", "sugar gliders", "Tiny glider with a dark back stripe. Glides between trees at night in family groups."},
+  {32, "Squirrel glider", "squirrel gliders", "Bigger than a sugar glider, with a bushy tail. Glides between hollow trees at night."},
+  {32, "Greater glider", "greater gliders", "Big, fluffy, nocturnal glider that eats gum leaves and needs old hollow trees. Threatened."},
   {0, "Rufous bettong", "rufous bettongs|bettong|bettongs", "Small kangaroo relative that carries nest grass with its tail. Shy and nocturnal."},
-  {0, "Long-nosed bandicoot", "long nosed bandicoot|bandicoot|bandicoots", "Forages at night, leaving small cone-shaped holes in lawns and leaf litter."},
+  {32, "Long-nosed bandicoot", "long nosed bandicoot|bandicoot|bandicoots", "Forages at night, leaving small cone-shaped holes in lawns and leaf litter."},
   {0, "Rakali", "water rat|water rats|rakalis", "Sleek native water rat with a white-tipped tail. Swims in creeks and estuaries, often at dusk."},
   {0, "Spotted-tailed quoll", "spotted tailed quoll|quoll|quolls|tiger quoll", "Spotted coat and tail. A top predator of wet forests; threatened and very rarely seen."},
   {0, "Dingo", "dingoes|dingos|wild dog|wild dogs", "Tawny native dog, mostly shy. Don't feed or approach it; keep children close and dogs on a lead."},
-  {0, "Antechinus", "antechinuses|yellow footed antechinus", "Small, mouse-like marsupial that hunts insects. Males die after a frantic winter breeding season."},
+  {32, "Antechinus", "antechinuses|yellow footed antechinus", "Small, mouse-like marsupial that hunts insects. Males die after a frantic winter breeding season."},
   // ---- Bats
   {1, "Grey-headed flying fox", "grey headed flying fox|grey headed flying foxes", "Big fruit and blossom bat with a rusty collar. Roosts in noisy camps. Vulnerable."},
   {1, "Black flying fox", "black flying foxes", "All-dark fruit bat. Roosts in big camps by day and pollinates native trees at night."},
@@ -161,10 +165,10 @@ static const Wild WILDLIFE[] = {
   {4, "Osprey", "ospreys", "Pale-headed raptor that plunges feet-first for fish. Builds big stick nests on poles and islands."},
   {4, "Pacific baza", "baza|pacific bazas", "Crested hawk with a barred chest. Hunts large insects and tree frogs in the canopy."},
   // ---- Water birds
-  {5, "Australian pelican", "pelican|pelicans|australian pelicans", "Huge white bird with the longest bill of any bird. Scoops fish in bays and lakes."},
+  {30, "Australian pelican", "pelican|pelicans|australian pelicans", "Huge white bird with the longest bill of any bird. Scoops fish in bays and lakes."},
   {5, "Australian white ibis", "white ibis|ibis|bin chicken|bin chickens", "White with a bare black head and curved bill. Scavenges in parks; please don't feed it."},
   {5, "Straw-necked ibis", "straw necked ibis", "Black and white with golden straw-like neck plumes. Flocks over paddocks eating insects."},
-  {5, "Eastern curlew", "curlew|curlews|eastern curlews", "World's largest curlew. Critically endangered migrant in Moreton Bay in summer. Keep clear."},
+  {5, "Eastern curlew", "eastern curlews", "World's largest curlew. Critically endangered migrant in Moreton Bay in summer. Keep clear."},
   {5, "Bar-tailed godwit", "bar tailed godwit|godwit|godwits", "Long-legged shorebird that flies non-stop from Alaska to Australia and arrives each spring."},
   {5, "Pied oystercatcher", "oystercatcher|oystercatchers|pied oystercatchers", "Black and white with a long orange-red bill. Prises open shellfish on beaches and flats."},
   {5, "Great egret", "great egrets|egret|egrets", "Tall white heron with a yellow bill. Stalks fish and frogs in shallow water."},
@@ -174,8 +178,8 @@ static const Wild WILDLIFE[] = {
   {5, "Pacific black duck", "black duck|black ducks|pacific black ducks", "Common dark brown duck with a striped face. Found on almost any water."},
   {5, "Australasian darter", "darter|darters|snake bird|snakebird|snakebirds", "Long-necked snake bird that swims with only its neck above water and spears fish."},
   {5, "Little pied cormorant", "little pied cormorants|cormorant|cormorants", "Small black and white diving bird. Dries its wings spread wide on a perch."},
-  {5, "Silver gull", "seagull|seagulls|gull|gulls|silver gulls", "White gull with a red bill and legs. Scavenges for chips, so please don't feed it."},
-  {5, "Crested tern", "crested terns|tern|terns", "Grey and white seabird with a shaggy black cap. Dives for fish along the coast."},
+  {30, "Silver gull", "seagull|seagulls|gull|gulls|silver gulls", "White gull with a red bill and legs. Scavenges for chips, so please don't feed it."},
+  {30, "Crested tern", "crested terns|tern|terns", "Grey and white seabird with a shaggy black cap. Dives for fish along the coast."},
   {5, "Masked lapwing", "plover|plovers|masked plover|masked lapwings|lapwing", "Yellow face wattles and a loud alarm call. Swoops when nesting; walk away calmly."},
   {5, "Comb-crested jacana", "comb crested jacana|jacana|jacanas|lotus bird|lotusbird", "Walks on floating lily pads on very long toes. A wetland specialist."},
   {5, "Purple swamphen", "swamphen|swamphens|pukeko|purple swamphens", "Blue-purple with a red bill and frontal shield. Stalks wetland edges eating reeds."},
@@ -213,7 +217,7 @@ static const Wild WILDLIFE[] = {
   {7, "Saw-shelled turtle", "saw shelled turtle|sawshelled turtle", "Serrated back edge to its shell. Lives in rainforest and eucalypt creeks of SE Queensland."},
   {7, "Mary River turtle", "mary river turtles|green haired turtle|punk turtle", "Found only in the Mary River. Algae can grow on its head like green hair. Endangered."},
   // ---- Frogs
-  {8, "Cane toad", "cane toads|toad|toads", "Introduced, warty, poison glands behind the eyes. Toxic to pets. Wash hands after touching."},
+  {8, "Cane toad", "cane toads|caine toad|caine toads|toad|toads", "Introduced, warty, poison glands behind the eyes. Toxic to pets. Wash hands after touching."},
   {8, "Green tree frog", "green treefrog|whites tree frog|dumpy tree frog|green tree frogs", "Large, plump, smooth green frog with sticky toes. Often in gardens and drains. Harmless."},
   {8, "Striped marsh frog", "striped marsh frogs", "Striped brown frog with a tok call like a ball being hit. Foam nests on still water."},
   {8, "Eastern dwarf tree frog", "dwarf tree frog|eastern dwarf treefrog", "Small tree frog with an insect-like call. Common in coastal wetlands and gardens."},
@@ -343,7 +347,7 @@ static const Wild WILDLIFE[] = {
   {19, "Sundew", "sundews|drosera|carnivorous plant|carnivorous plants", "Tiny carnivorous plant with sticky red tentacles that trap insects. In wet heath and sandy soils."},
   {19, "Greenhood orchid", "greenhood orchids|pterostylis|greenhood", "Small, hooded flowers on thin stems in forest in winter and spring. Watch your step."},
   {19, "Donkey orchid", "donkey orchids|diuris", "Yellow and brown flowers with donkey-ear petals appear from late winter in grassy forest."},
-  {19, "Rock orchid", "rock orchids|sydney rock orchid|dendrobium speciosum|king orchid", "Large creamy flower spikes on rocks and trees in spring. Native orchids are protected."},
+  {19, "Rock orchid", "rock orchids|sydney rock orchid|dendrobium speciosum", "Large creamy flower spikes on rocks and trees in spring. Native orchids are protected."},
   {19, "Native ginger", "blue ginger|alpinia|alpinia caerulea", "Broad, shiny leaves, white flowers, and bright blue berries in damp rainforest understorey."},
   {19, "Native hibiscus", "native rosella|hibiscus heterophyllus|native hibiscus rose", "Large pink and white flowers on a tall prickly shrub in rainforest gullies, spring to summer."},
   {19, "Everlasting daisy", "paper daisy|paper daisies|everlasting daisies|everlastings|xerochrysum", "Papery yellow flowers that hold their shape when dry. Blooms in open forest and heath."},
@@ -360,8 +364,8 @@ static const Wild WILDLIFE[] = {
   // ---- Weeds
   {21, "Lantana", "lantana camara|lantana bush", "Spiky shrub with multicoloured flowers. Invasive; berries toxic. Clean seeds off your boots."},
   {21, "Camphor laurel", "camphor|camphor trees|camphor laurels|cinnamomum camphora", "Invasive tree that smells of camphor when crushed. Spread by birds; outcompetes natives."},
-  {21, "Cat's claw creeper", "cats claw creeper|cats claw|dolichandra", "Weed vine with yellow trumpet flowers that smothers trees. Its hooks cling to bark."},
-  {21, "Madeira vine", "anredera|mignonette vine|=madeira", "Invasive climber with heart-shaped leaves and small aerial tubers that spread easily."},
+  {31, "Cat's claw creeper", "cats claw creeper|cats claw|dolichandra", "Weed vine with yellow trumpet flowers that smothers trees. Its hooks cling to bark."},
+  {31, "Madeira vine", "anredera|mignonette vine|=madeira", "Invasive climber with heart-shaped leaves and small aerial tubers that spread easily."},
   {21, "Privet", "chinese privet|small leaved privet", "Invasive tree that shades out creek banks. Spread by birds; white flower clusters in spring."},
   {21, "Singapore daisy", "wedelia|sphagneticola", "Creeping weed with yellow daisies that smothers native groundcovers along creeks and tracks."},
   {21, "Giant rat's tail grass", "giant rats tail grass|rats tail grass|sporobolus", "Tall tussock weed; seeds stick to boots and vehicles. Avoid infested paddocks."},
@@ -406,8 +410,8 @@ static const Wild WILDLIFE[] = {
   {2, "Eastern bristlebird", "bristlebird", "A rare, shy brown bird of dense grassy undergrowth, more often heard than seen."},
   {3, "Coxen's fig-parrot", "coxens fig parrot|fig parrot", "A tiny, very rare green parrot of rainforest figs in SEQ and northern NSW."},
   {3, "Glossy black cockatoo", "glossy black|glossy black cockatoos", "A dark, quiet cockatoo that feeds on she-oak cones. Look for chewed cones below."},
-  {0, "Yellow-bellied glider", "yellow bellied glider", "A large glider of tall eucalypt forest, known for loud night calls and V cuts in bark."},
-  {0, "Feathertail glider", "feather tail glider", "A mouse-sized glider with a feather-like tail that feeds on nectar at night."},
+  {32, "Yellow-bellied glider", "yellow bellied glider", "A large glider of tall eucalypt forest, known for loud night calls and V cuts in bark."},
+  {32, "Feathertail glider", "feather tail glider", "A mouse-sized glider with a feather-like tail that feeds on nectar at night."},
   {0, "Long-nosed potoroo", "potoroo|potoroos", "A small, shy hopping marsupial that digs for fungi in dense undergrowth."},
   {13, "Manta ray", "manta|manta rays|mantas", "A huge, harmless ray that filters plankton. Seen off Julian Rocks and Stradbroke, mostly in warmer months."},
   {13, "Grey nurse shark", "grey nurse|grey nurse sharks", "A slow, toothy but placid shark that gathers at rocky reefs, including Julian Rocks in cooler months."},
@@ -440,5 +444,67 @@ static const Wild WILDLIFE[] = {
   {19, "Wedding bush", "wedding bushes", "A shrub covered in starry white flowers in spring. Its sap can irritate."},
   {15, "White cedar fruit", "white cedar", "A deciduous tree whose yellow berries are poisonous to people and dogs."},
   {15, "Wild nightshades", "nightshade|nightshades|deadly nightshade", "Weedy shrubs with star flowers and small berries, many poisonous. Don't taste them."},
+  {8, "Scarlet-sided banjo frog", "banjo frog|banjo frogs|pobblebonk|northern banjo frog", "Burrowing frog with red-orange flanks. Its call is a hollow bonk or plonk."},
+  {8, "Stony creek frog", "stony creek frogs", "Small brown frog of rocky creeks; breeding males can turn bright yellow."},
+  {8, "Common eastern froglet", "eastern froglet|froglet|froglets", "Tiny, very variable ground frog of puddles, ditches and pond edges."},
+  {8, "Dainty tree frog", "dainty green tree frog", "Small green and fawn tree frog with a brown stripe through the eye. Ponds and reeds."},
+  {8, "Cascade tree frog", "cascade treefrog", "A frog of rocky mountain streams in rainforest. Look, don't handle."},
+  {8, "Toad or native frog", "toad or frog|frog or toad", "Cane toads have a bony head ridge, big glands behind the eyes and dry warty skin. Unsure? Leave it."},
+  {7, "Asian house gecko", "house gecko|house geckos|pest gecko|pest geckos", "Introduced pale gecko on walls and ceilings that makes a chuck-chuck chirp."},
+  {7, "Burton's legless lizard", "burtons legless lizard|legless lizard|legless lizards", "Legless lizard with a pointed snout. Often taken for a snake; leave it be."},
+  {6, "Pale-headed snake", "pale headed snake", "Venomous, grey with a pale head and white nape patch. Often in trees. Don't touch."},
+  {6, "Marsh snake", "marsh snakes", "Venomous brown snake with face stripes, near swamps and creeks. Keep well back."},
+  {6, "Blind snakes", "blind snake|blindsnake", "Small, smooth, worm-like burrowing snakes that eat ants. Harmless."},
+  {32, "Northern brown bandicoot", "brown bandicoot", "Stocky brown digger that leaves small cone-shaped holes. Active at night."},
+  {0, "Brush-tailed rock-wallaby", "rock wallaby|rock wallabies|brush tailed rock wallaby", "Threatened wallaby of cliffs and rock piles, with a bushy tail. Watch from afar."},
+  {0, "Whiptail wallaby", "pretty faced wallaby|whiptail", "Grey wallaby with a white cheek stripe and very long tail, in open forest."},
+  {32, "Short-eared possum", "short eared possum|mountain brushtail possum|bobuck", "Dark, thickset possum of wet mountain forest, active at night."},
+  {32, "Brush-tailed phascogale", "phascogale|tuan|brush tailed phascogale", "Small grey hunter with a black bottlebrush tail. Nocturnal and uncommon."},
+  {32, "Common dunnart", "dunnart|dunnarts", "Mouse-sized marsupial with a pointed snout that eats insects. Not a mouse."},
+  {29, "Magpie-lark", "magpie lark|peewee|peewees|mudlark", "Black and white bird that builds a mud nest. Pairs call in duet."},
+  {29, "Grey butcherbird", "grey butcherbirds", "Grey and white songbird with a hooked bill and a rich song."},
+  {29, "Pied butcherbird", "pied butcherbirds", "Black and white butcherbird famous for its fluting song."},
+  {29, "Blue-faced honeyeater", "blue faced honeyeater|banana bird", "Large honeyeater with blue skin around the eye and an olive back."},
+  {29, "Lewin's honeyeater", "lewins honeyeater", "Olive honeyeater with a yellow ear patch and a machine-gun rattle call."},
+  {29, "Rainbow bee-eater", "rainbow bee eater|bee eater|bee eaters", "Bright bird that catches bees in flight and nests in sandy burrows."},
+  {29, "Dollarbird", "dollar bird", "Summer visitor with a red bill and coin-like pale wing spots."},
+  {5, "Australian wood duck", "wood duck|wood ducks|maned duck", "Brown-headed duck that grazes on grass near water and nests in hollows."},
+  {5, "Dusky moorhen", "moorhen|moorhens", "Dark waterbird with a red and yellow bill, common on ponds and creeks."},
+  {30, "Wedge-tailed shearwater", "shearwater|shearwaters|muttonbird|muttonbirds", "Brown seabird nesting in island burrows. Keep to paths near colonies."},
+  {30, "Australasian gannet", "gannet|gannets", "White seabird that plunge-dives for fish, mostly seen off headlands in winter."},
+  {30, "Brown booby", "booby|boobies", "Dark brown seabird with a white belly that dives for fish offshore."},
+  {30, "Little tern", "little terns", "Tiny threatened tern that nests on beaches. Keep dogs and feet clear."},
+  {30, "Caspian tern", "caspian terns", "The largest tern, with a heavy red bill. Estuaries and beaches."},
+  {30, "Pied cormorant", "pied cormorants", "Large black and white cormorant of bays and estuaries."},
+  {30, "Great cormorant", "great cormorants|black cormorant", "Large black cormorant with a yellow face, on rivers, lakes and estuaries."},
+  {30, "Lesser frigatebird", "frigatebird|frigatebirds|frigate bird", "Black seabird with long wings and forked tail, often seen after storms."},
+  {14, "Common starling", "starling|starlings", "Invasive glossy dark bird that takes hollows from native birds."},
+  {14, "House sparrow", "sparrow|sparrows", "Invasive small brown bird that lives around buildings."},
+  {14, "Spotted dove", "spotted turtle dove|spotted doves", "Invasive dove with a black and white spotted neck patch."},
+  {14, "Feral pigeon", "rock dove|feral pigeons", "Invasive town pigeon descended from the rock dove."},
+  {14, "Scaly-breasted munia", "nutmeg mannikin|scaly breasted munia|munia", "Invasive small brown finch with a scaly-patterned breast, in long grass."},
+  {14, "Mallard", "mallards|mallard duck", "Invasive duck that interbreeds with our Pacific black duck."},
+  {21, "Easter cassia", "cassia|senna|easter cassias", "Sprawling shrub with bright yellow flowers in autumn, around Easter. Spreads into bush."},
+  {21, "Wild tobacco", "wild tobacco tree|tobacco bush", "Large furry grey-green leaves, purple flowers. Berries poisonous, hairs irritate. Don't touch."},
+  {21, "Chinese celtis", "celtis|chinese elm", "Weed tree with three-veined toothed leaves that invades creek banks."},
+  {31, "Balloon vine", "balloon vines", "Weed climber with papery balloon seed pods that smothers creek forest."},
+  {31, "Morning glory", "morning glory vine", "Vigorous vine with purple trumpet flowers that smothers other plants."},
+  {31, "Climbing asparagus", "asparagus vine", "Weedy feathery climber with red-orange berries, smothering rainforest plants."},
+  {21, "Ground asparagus", "asparagus fern", "Prickly sprawling weed with red berries, common on coasts and bush edges."},
+  {21, "Ochna", "mickey mouse plant", "Weed shrub with black berries on red sepals. Spread by birds."},
+  {21, "Broad-leaved pepper tree", "broad leaved pepper tree|pepper tree|brazilian pepper", "Weed tree with clusters of red berries. Sap can irritate skin."},
+  {21, "Cocos palm", "cocos palms|queen palm", "Feathery garden palm that seeds into bushland."},
+  {21, "Groundsel bush", "groundsel", "Weed shrub with fluffy white seed heads in autumn, on wet ground."},
+  {21, "Fireweed", "fire weed", "Yellow daisy weed of paddocks, toxic to cattle and horses."},
+  {21, "Tropical soda apple", "soda apple", "Prickly weed with striped fruit. Report sightings; don't spread seed."},
+  {21, "Salvinia", "water fern weed", "Floating weed with folded furry leaves that can blanket still water."},
+  {21, "Water hyacinth", "hyacinth", "Floating weed with swollen stems and lilac flowers that chokes waterways."},
+  {31, "Dutchman's pipe", "dutchmans pipe|aristolochia", "Weed vine whose pipe-shaped flowers give it away. Poisons Richmond birdwing caterpillars."},
+  {21, "Wandering trad", "trad|tradescantia|wandering jew", "Creeping weed with white three-petal flowers that carpets damp ground."},
+  {21, "Crofton weed", "crofton", "Weed with purple stems and white flower heads. Harmful to horses."},
+  {21, "Mistflower", "mist flower|creeping crofton weed", "Low weed with purple stems and white flower heads along creeks."},
+  {21, "Alligator weed", "alligator grass", "Hollow stems, papery white flowers. Report it and don't move any pieces."},
+  {21, "Cobbler's pegs", "cobblers pegs|farmers friends", "Weed with needle-like black seeds that stick to socks. Bin them, don't drop them."},
+  {21, "Fishbone fern", "fish bone fern", "Dense weed fern spread from gardens; crowds out native ground plants."},
 };
 #define WILD_COUNT ((int)(sizeof(WILDLIFE) / sizeof(WILDLIFE[0])))

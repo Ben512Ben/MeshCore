@@ -29,7 +29,7 @@
 
 #define TRAILBOT_HDR_LEN   6   // "(n/N) "
 #define TRAILBOT_MORE_LEN  9   // " +NN more"
-#define TRAILBOT_MAX_ITEMS 24
+#define TRAILBOT_MAX_ITEMS 48
 #define TRAILBOT_QUERY_MAX 48
 
 // lowercase letters and digits only. apostrophes vanish (Moran's -> morans), other characters become one space.

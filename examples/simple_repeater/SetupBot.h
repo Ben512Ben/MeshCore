@@ -341,7 +341,7 @@ public:
         while (*a == ' ') a++;
         last_ms = now_ms;
         int f, l;
-        if (*a == 0) startAll();
+        if (*a == 0) bootPrompt(now_ms);   // the same question as after a reboot, so !last is offered again
         else if (suWord(a, "show")) h->suShow();
         else if (suWord(a, "last")) { finish(); h->suRestore(); }
         else if (suItemByName(a, &f, &l)) {

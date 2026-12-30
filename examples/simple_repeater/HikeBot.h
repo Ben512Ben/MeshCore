@@ -180,6 +180,7 @@ static inline HikePerson* hikePeopleArr() {
 static uint16_t g_hike_tick = 0;
 static bool g_hike_ready = false;
 static uint8_t g_hike_cyc[HIKE_TOPIC_COUNT];
+static void hbStart();   // clears the bot's memory of people, once
 
 // a running hike timer older than this is treated as left on (the same limit hbDoFinish uses), so it no longer
 // protects its slot
@@ -232,6 +233,13 @@ static HikePerson* hikePersonFor(uint16_t id, uint32_t now_utc) {
   p->sg_town = -1;
   p->sg_region = -1;
   return p;
+}
+
+static void hbStart() {
+  if (g_hike_ready) return;
+  memset(g_hike_cyc, 255, sizeof(g_hike_cyc));
+  memset(g_hike_people, 0, sizeof(HikePerson) * HIKE_PEOPLE);
+  g_hike_ready = true;
 }
 
 // ---------------------------------------------------------------------------------------------------------------
@@ -870,9 +878,25 @@ static HB_NOINLINE int hbParseDuration(const char* norm) {
     }
     if (val < 0 || !unit) continue;
     int mins = -1;
+    // "1h30": the minutes are stuck to the hour unit
+    int extra = 0;
+    for (int u = 1; u < ul; u++)
+      if (unit[u] >= '0' && unit[u] <= '9') {
+        for (int d = u; d < ul && unit[d] >= '0' && unit[d] <= '9' && extra < 100; d++) extra = extra * 10 + (unit[d] - '0');
+        ul = u;
+        break;
+      }
     if ((ul == 1 && unit[0] == 'h') || (ul == 2 && memcmp(unit, "hr", 2) == 0) || (ul == 3 && memcmp(unit, "hrs", 3) == 0) ||
         (ul == 4 && memcmp(unit, "hour", 4) == 0) || (ul == 5 && memcmp(unit, "hours", 5) == 0))
-      mins = val * 60;
+    {
+      mins = val * 60 + (extra < 60 ? extra : 0);
+      int j = (k > 0 && k < l) ? i + 1 : i + 2;   // the word after the unit
+      if (!extra && j == w.n - 1) {   // "1h 30", "2 hours 15": a bare number at the end is the minutes
+        int m = 0, d = 0;
+        while (d < w.l[j] && w.p[j][d] >= '0' && w.p[j][d] <= '9' && m < 100) m = m * 10 + (w.p[j][d++] - '0');
+        if (d == w.l[j] && m < 60) mins += m;
+      }
+    }
     else if ((ul == 1 && unit[0] == 'm') || (ul == 3 && memcmp(unit, "min", 3) == 0) || (ul == 4 && memcmp(unit, "mins", 4) == 0) ||
              (ul == 6 && memcmp(unit, "minute", 6) == 0) || (ul == 7 && memcmp(unit, "minutes", 7) == 0))
       mins = val;
@@ -1407,6 +1431,7 @@ static HB_NOINLINE void hbExplainElapsed(HbCtx* H, int elapsed, int t, bool from
       if (pct < 20) pct = 20;
       p->pace_pct = p->pace_pct ? (uint16_t)((p->pace_pct + pct) / 2) : (uint16_t)pct;
       if (p->pace_n < 255) p->pace_n++;
+      hbMsg(&H->o, "Pace updated: for a 2h walk I now expect you to take about %d min.", 120 * p->pace_pct / 100);
     }
   }
 }
@@ -2288,8 +2313,8 @@ static void hbReadKm(const char* text, uint16_t* dmin, uint16_t* dmax) {
   uint16_t v = (uint16_t)(atof(b) * 10 + 0.5);
   const char* bt = strstr(s, "between ");
   if (bt && bt < b) { *dmin = (uint16_t)(atof(bt + 8) * 10 + 0.5); *dmax = v; }
-  else if (strstr(s, "over ") || strstr(s, "more than") || strstr(s, "longer than") || strstr(s, "at least")) *dmin = v;
-  else if (strstr(s, "under ") || strstr(s, "less than") || strstr(s, "shorter than") || strstr(s, "up to") || strstr(s, "max") ||
+  else if (strstr(s, "over ") || strstr(s, "more than") || strstr(s, "longer than") || strstr(s, "longer then") || strstr(s, "more then") || strstr(s, "at least")) *dmin = v;
+  else if (strstr(s, "under ") || strstr(s, "less than") || strstr(s, "shorter than") || strstr(s, "shorter then") || strstr(s, "less then") || strstr(s, "up to") || strstr(s, "max") ||
            strstr(s, "within") || strstr(s, "below")) *dmax = v;
 }
 
@@ -3472,6 +3497,7 @@ static HB_NOINLINE int hbWalkAnswer(HbCtx* H, HbWords* w) {
   if (!P->sg_ghi) { P->sg_glo = old.sg_glo; P->sg_ghi = old.sg_ghi; }
   if (!P->sg_tmin && !P->sg_tmax) { P->sg_tmin = old.sg_tmin; P->sg_tmax = old.sg_tmax; }
   P->sg_feat |= old.sg_feat;
+  if (!P->sg_dmin && !P->sg_dmax) { P->sg_dmin = old.sg_dmin; P->sg_dmax = old.sg_dmax; }
   if (P->sg_town < 0 && P->sg_region < 0) { P->sg_town = old.sg_town; P->sg_region = old.sg_region; }
   P->ask = HA_NONE;
   if (P->sg_town < 0 && P->sg_region < 0) return hbAskPlace(H, false);   // town first
@@ -3858,11 +3884,7 @@ static HB_NOINLINE int hbSelfChat(HbCtx* H) {
 static HB_NOINLINE int hbWildExact(HbOut* o, const char* q);
 static HB_NOINLINE int hbWildList(HbOut* o, int kind, int idx);
 static HB_NOINLINE int hikebotCore(const HikeCtx* c, const char* text, char out[][BOT_MSG_MAX + 1]) {
-  if (!g_hike_ready) {
-    memset(g_hike_cyc, 255, sizeof(g_hike_cyc));
-    memset(g_hike_people, 0, sizeof(HikePerson) * HIKE_PEOPLE);
-    g_hike_ready = true;
-  }
+  hbStart();
   static HbCtx H;   // static: keeps the stack small
   memset(&H, 0, sizeof(H));
   H.c = c;
@@ -4323,6 +4345,8 @@ static const char* hbAnimalIn(const char* s) {
   return NULL;
 }
 
+#include "Extras.h"
+
 static HB_NOINLINE int hikebotReplyInner(const HikeCtx* c, const char* text, char out[][BOT_MSG_MAX + 1]) {
   c->wiki_q[0] = 0;
   c->wiki_more = false;
@@ -4365,6 +4389,45 @@ static HB_NOINLINE int hikebotReplyInner(const HikeCtx* c, const char* text, cha
   int prefix = (int)strlen(c->node_name) + 2;
   o.budget = BOT_MSG_MAX - (prefix > 39 ? 39 : prefix);
   if (o.budget > BOT_TEXT_MAX) o.budget = BOT_TEXT_MAX;
+
+  {   // rivers, sounds, peak comparisons, runs, pace, walk follow-ups (Extras.h)
+    XMem* xm = xMem(id);
+    hbStart();
+    HikePerson* xp = hikePersonFor(id, c->now_utc);
+    int got = 0;
+    if (ctxAny(norm, "whats my pace;what is my pace;my pace;how fast am i;how fast do i walk")) {
+      if (xp && xp->pace_pct) hbMsg(&o, "For a 2h walk I expect you to take about %d min.", 120 * xp->pace_pct / 100);
+      else hbMsg(&o, "I don't know your pace yet. Time a walk with the hike timer and I'll learn it.");
+      got = o.n;
+    }
+    if (!got) got = xPlainWord(norm, &o);
+    if (!got) got = xRun(norm, padded, xp, &o);
+    if (!got) got = xSounds(padded, &o);
+    if (!got) got = xRivers(xm, norm, padded, now, &o);
+    if (!got) got = xPeaks(xm, norm, padded, now, &o);
+    if (got) {
+      p->pending[0] = 0;
+      if (xp) xp->ask = HA_NONE;
+      return o.n;
+    }
+    if (!hbHas(padded, "it;that river;that one")) xm->river = -1;   // they moved on: "it" is no longer the river
+    static char follow[CHAT_WORK_MAX];
+    if (xWalkFollow(xm, text, norm, padded, now, xp && xp->ask == HA_PLACE, follow, sizeof(follow))) {
+      p->pending[0] = 0;
+      if (!strstr(follow, " in ") && xp) {   // no recent area: keep the wishes and ask where
+        hbClearFilters(xp);
+        hbReadKm(text, &xp->sg_dmin, &xp->sg_dmax);
+        if (hbHas(padded, "easy;easier")) { xp->sg_glo = 1; xp->sg_ghi = 2; }
+        else if (hbHas(padded, "moderate")) { xp->sg_glo = 3; xp->sg_ghi = 3; }
+        else if (hbHas(padded, "hard;harder")) { xp->sg_glo = 4; xp->sg_ghi = 5; }
+        for (int i = 0; i < HB_FEAT_COUNT; i++) if (hbHas(padded, HB_FEATS[i].keys)) xp->sg_feat |= (uint16_t)(1u << i);
+        xp->ask = HA_PLACE;
+        hbMsg(&o, "Which town or region? For example Springbrook, Gold Coast or Brisbane.");
+        return o.n;
+      }
+      return hikebotCore(c, follow, out);
+    }
+  }
 
   {   // rail trail sections, then peak heights: facts, so they come before follow-ups and small talk
     static char fact[200];
@@ -4643,7 +4706,44 @@ static HB_NOINLINE int hikebotReplyNoted(const HikeCtx* c, const char* text, cha
 
 // Around the reply: how long since the last chat, greetings after a quiet spell, and a little gratitude (LastChat.h).
 // Only real chat on the bot channel counts: not signal tests, not the calculator (nor the test, calc and relay channels).
+// "1.5 hours", "2.25h" -> "90 min", "135 min": normalising would drop the point and read "1 5 hours" as 5 hours
+static void hbFixHours(const char* in, char* out, int osz) {
+  int n = 0;
+  for (const char* p = in; *p && n < osz - 1;) {
+    bool start = isdigit((unsigned char)*p) && (p == in || !(isalnum((unsigned char)p[-1]) || p[-1] == '.'));
+    if (start) {
+      char* end;
+      long whole = strtol(p, &end, 10);
+      if (*end == '.' && isdigit((unsigned char)end[1]) && whole < 1000) {
+        const char* q = end + 1;
+        long frac = 0, scale = 1;
+        for (; isdigit((unsigned char)*q); q++)
+          if (scale < 1000) { frac = frac * 10 + (*q - '0'); scale *= 10; }
+        const char* u = q;
+        while (*u == ' ') u++;
+        char w[8];
+        int k = 0;
+        while (k < 7 && isalpha((unsigned char)u[k])) { w[k] = (char)tolower((unsigned char)u[k]); k++; }
+        w[k] = 0;
+        if (!strcmp(w, "h") || !strcmp(w, "hr") || !strcmp(w, "hrs") || !strcmp(w, "hour") || !strcmp(w, "hours")) {
+          int got = snprintf(out + n, osz - n, "%ld min", whole * 60 + (frac * 60 + scale / 2) / scale);
+          n = got < osz - n ? n + got : osz - 1;
+          p = u + k;
+          continue;
+        }
+        while (p < q && n < osz - 1) out[n++] = *p++;   // another decimal ("2.5 km"): unchanged
+        continue;
+      }
+    }
+    out[n++] = *p++;
+  }
+  out[n] = 0;
+}
+
 static HB_NOINLINE int hikebotReply(const HikeCtx* c, const char* text, char out[][BOT_MSG_MAX + 1]) {
+  static char fixed[CHAT_WORK_MAX];
+  hbFixHours(text, fixed, sizeof(fixed));
+  text = fixed;
   g_lc_greeting = false;
   if (c->test_only || c->calc_only || !c->self.have) return hikebotReplyNoted(c, text, out);
 

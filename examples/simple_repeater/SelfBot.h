@@ -109,7 +109,7 @@ static int selfTopic(const char* padded) {
     return SELF_LAST;
   if (selfHas(padded, "strongest neighbour;strongest neighbor;best neighbour;best neighbor;closest neighbour;closest neighbor;"
                       "loudest neighbour;best signal;strongest signal;best repeater;strongest repeater;who is the strongest;"
-                      "who is your closest"))
+                      "who is your closest;who is the loudest;whos the loudest;who is loudest;whos loudest;who is the closest;whos the closest;who is closest;whos closest"))
     return SELF_BEST;
   if (selfHas(padded, "are you lonely;are you alone;do you get lonely;do you feel lonely;are you on your own;are you by yourself;"
                       "are you isolated"))
