@@ -1,7 +1,7 @@
 // RemindBot.h - reminders for TrailBot ("remind me at 10am on Saturday to take my hiking boots").
 //
 // Pure functions with no mesh, radio or Arduino calls, so they can be tested on a computer.
-//   - the reminder table: up to REM_PER_PERSON (3) reminders per person, REM_MAX (60) in all, RAM only (lost on reboot, like the hike timers).
+//   - the reminder table: up to REM_PER_PERSON (3) reminders per person, REM_MAX (150) in all, RAM only (lost on reboot, like the hike timers).
 //     The table lives in PSRAM (PsBuf.h), made the first time it is used
 //   - remindFormat(): the text posted when a reminder is due:  @[Ann] reminder: take my hiking boots
 //   - remindSleepStep(): the decision the repeater's main loop takes about reminders and sleep (post it, wake the radio early,
@@ -17,7 +17,7 @@
 #include <string.h>
 #include "PsBuf.h"
 
-#define REM_MAX          60              // reminders in all
+#define REM_MAX          150             // reminders in all
 #define REM_PER_PERSON   3               // reminders one person can have at a time
 #define REM_TEXT_MAX     60              // characters of reminder text kept
 #define REM_NAME_MAX     32              // characters of the sender's name kept (for the @[name] mention)

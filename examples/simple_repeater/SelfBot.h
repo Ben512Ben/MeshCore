@@ -758,7 +758,7 @@ static bool aboutAnswer(int topic, const HikeRelayCmd* rc, int rc_n, uint32_t se
                            "I read your words, look for keywords and pick a reply written in advance. Ask what I can do, or what ELIZA is.");
       else
         snprintf(out, osz, "A little rule-based hiking helper on a LoRa repeater. No internet, no AI model, no cloud.~"
-                           "I spot keywords like trail names, times and feelings, then reply from my rules. Ask what I can do.");
+                           "I spot keywords like trail names, times and feelings, then reply from my rules. Ask what I can do.~Map data (c) OpenStreetMap contributors.");
       return true;
     }
     case ABOUT_ELIZA:

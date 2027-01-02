@@ -4346,6 +4346,7 @@ static const char* hbAnimalIn(const char* s) {
 }
 
 #include "Extras.h"
+#include "GeoBot.h"
 
 static HB_NOINLINE int hikebotReplyInner(const HikeCtx* c, const char* text, char out[][BOT_MSG_MAX + 1]) {
   c->wiki_q[0] = 0;
@@ -4685,7 +4686,8 @@ static HB_NOINLINE int hikebotReplyNoted(const HikeCtx* c, const char* text, cha
     if (o.budget > BOT_TEXT_MAX) o.budget = BOT_TEXT_MAX;
     c->wiki_q[0] = 0;
     c->wiki_more = false;
-    n = hbDirect(c, me, text, norm, padded, now, &o);
+    n = geoReply(text, who, now, &o);   // where things are (GeoBot.h)
+    if (n <= 0) n = hbDirect(c, me, text, norm, padded, now, &o);
     if (n > 0) {
       g_hb_plain = true;
       g_chat_joke[0] = 0;
