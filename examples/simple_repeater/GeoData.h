@@ -3394,6 +3394,8 @@ static const GeoPt GEO_PTS[] = {
   {"Jerusalem Cliffs Lookout", "jerusalem cliffs lookout", -2852717, 15334151, 0, K_LOOKOUT, 0},
   {"Mountain View Lookout", "mountain view lookout", -2678154, 15286821, 0, K_LOOKOUT, 0},
   {"Tamborine Powerline Lookout", "tamborine powerline lookout", -2787807, 15321346, 0, K_LOOKOUT, 0},
+  {"North Tamborine", "north tamborine", -2792756, 15318484, 0, K_VILLAGE, 0},
+  {"Eagle Heights", "eagle heights", -2792200, 15320700, 0, K_VILLAGE, 0},
 };
 static const GeoStart GEO_STARTS[] = {
   {"Twin Falls Circuit", "twin falls circuit", -2822099, 15327277, "Canyon Lookout", -2822477, 15327100, "Tallanbana picnic area"},

@@ -27,8 +27,11 @@ struct GeoMem {
   uint8_t op, listn, shown;
   int16_t list[GEO_LIST];
   char pend[96];                         // the question waiting for !yes / !no
+  char lastq[96];                        // the last question, for "not X, I meant Y"
 };
 
+static void geoNorm(const char* in, char* out, int osz);
+static int geoStartOf(const char* trail);
 static GeoMem* geoMem(uint16_t id, uint32_t now) {
   static GeoMem* t = NULL;
   if (!t) t = (GeoMem*)psBuf(sizeof(GeoMem) * GEO_PEOPLE);
@@ -49,7 +52,8 @@ static GeoMem* geoMem(uint16_t id, uint32_t now) {
 #define GEO_N  ((int)(sizeof(GEO_PTS) / sizeof(GEO_PTS[0])))
 #define GEO_NS ((int)(sizeof(GEO_STARTS) / sizeof(GEO_STARTS[0])))
 
-static const char* geoName(int r) { return r >= GEO_TRAILREF ? GEO_STARTS[r - GEO_TRAILREF].name : GEO_PTS[r].name; }
+#define GEO_NOSTART 20000   // refs from here up are walks with no confirmed start (index into TRAILS)
+static const char* geoName(int r) { return r >= GEO_NOSTART ? TRAILS[r - GEO_NOSTART].name : r >= GEO_TRAILREF ? GEO_STARTS[r - GEO_TRAILREF].name : GEO_PTS[r].name; }
 static int geoKind(int r) { return r >= GEO_TRAILREF ? 15 : GEO_PTS[r].kind; }
 static void geoPos(int r, float* la, float* lo) {
   if (r >= GEO_TRAILREF) { *la = GEO_STARTS[r - GEO_TRAILREF].lat * 1e-5f; *lo = GEO_STARTS[r - GEO_TRAILREF].lon * 1e-5f; }
@@ -251,9 +255,12 @@ static void geoSayList(HbOut* o, GeoMem* m, const char* head) {
   for (int i = m->shown; i < stop && l < (int)sizeof(s) - 60; i++) {
     int r = m->list[i];
     char d[12] = "", h[24] = "";
-    if (m->from >= 0) geoFmtKm(geoKm(m->from, r), d, sizeof(d));
+    if (r >= GEO_NOSTART) snprintf(h, sizeof(h), "(distance unknown)");
+    else if (m->from >= 0) geoFmtKm(geoKm(m->from, r), d, sizeof(d));
     else geoHeight(r, h, sizeof(h));
-    l += snprintf(s + l, sizeof(s) - l, "%s%d. %s%s%s", i > m->shown ? ", " : "", i + 1, geoName(r), d[0] || h[0] ? " " : "",
+    char num[8] = "";
+    if (m->listn > 1) snprintf(num, sizeof(num), "%d. ", i + 1);
+    l += snprintf(s + l, sizeof(s) - l, "%s%s%s%s%s", i > m->shown ? ", " : "", num, geoName(r), d[0] || h[0] ? " " : "",
                   d[0] ? d : h);
   }
   m->shown = (uint8_t)stop;
@@ -292,7 +299,7 @@ static const char* geoWord(unsigned k) {
   if (k == GM(K_CAVE)) return "Caves";
   if (k == GM(K_LOOKOUT)) return "Lookouts";
   if (k == GM_TOWN) return "Places";
-  if (k == GM_TRAIL) return "Trail starts";
+  if (k == GM_TRAIL) return "Walks";
   return "Sights";
 }
 
@@ -308,6 +315,26 @@ static int geoNumber(const char* pd, const char* after) {   // the number follow
   return 0;
 }
 
+// map entries that only say what the thing is, not what it is called
+static bool geoUnnamed(int r) {
+  return r < GEO_TRAILREF && (strcmp(GEO_PTS[r].name, "Water Fall") == 0 || strcmp(GEO_PTS[r].name, "Water Falls") == 0);
+}
+
+// adds the walks filed under the anchor's town that have no confirmed start
+static void geoAddNoStart(GeoMem* m, int anchor) {
+  char a[64], key[64];
+  geoNorm(geoName(anchor), a, sizeof(a));
+  int town = -1;
+  for (unsigned i = 0; i < sizeof(TRAIL_TOWNS) / sizeof(TRAIL_TOWNS[0]) && town < 0; i++) {
+    geoNorm(TRAIL_TOWNS[i].name, key, sizeof(key));
+    if (strcmp(a, key) == 0 || (strstr(a, "tamborine") && strstr(key, "tamborine")) ||
+        (strcmp(a, " eagle heights ") == 0 && strstr(key, "tamborine"))) town = (int)i;
+  }
+  if (town < 0) return;
+  for (unsigned i = 0; i < sizeof(TRAILS) / sizeof(TRAILS[0]) && m->listn < GEO_LIST; i++)
+    if (TRAILS[i].town == town && geoStartOf(TRAILS[i].name) < 0) m->list[m->listn++] = (int16_t)(GEO_NOSTART + i);
+}
+
 // a list of things around 'anchor' (distance), or from the anchor's direction, or the tallest
 static int geoNear(HbOut* o, GeoMem* m, int anchor, unsigned want, const char* pd, uint32_t now) {
   static float score[GEO_LIST];
@@ -317,9 +344,15 @@ static int geoNear(HbOut* o, GeoMem* m, int anchor, unsigned want, const char* p
   static const char* const DW[4] = {" north of ", " east of ", " south of ", " west of "};
   for (int i = 0; i < 4; i++) if (strstr(pd, DW[i])) dir = i * 2;
   float radius = within > 0 ? (float)within : tallest ? 20.0f : 40.0f;
+  bool closest = hbHas(pd, "closest;nearest"), unnamed = want == GM(K_FALLS) && hbHas(pd, "unnamed;un named");
+  bool walks = want == GM_TRAIL && within <= 0 && !closest && !tallest;
+  if (unnamed) radius = 500.0f;
+  if (walks) radius = 10.0f;   // widened below only if there are fewer than 3
+again:
   m->listn = 0;
   for (int i = 0; i < GEO_N + GEO_NS; i++) {
     int r = i < GEO_N ? i : GEO_TRAILREF + i - GEO_N;
+    if (geoKind(r) == K_FALLS && (want & GM(K_FALLS)) && geoUnnamed(r) != unnamed) continue;
     if (r == anchor || !(want & GM(geoKind(r)))) continue;
     float d = geoKm(anchor, r);
     if (d > radius) continue;
@@ -331,6 +364,9 @@ static int geoNear(HbOut* o, GeoMem* m, int anchor, unsigned want, const char* p
     }
     geoAdd(m, score, r, tallest ? -(float)GEO_PTS[r].h : d);
   }
+  if (walks && m->listn < 3 && radius < 40.0f) { radius *= 2; goto again; }
+  int located = m->listn;
+  if (walks && dir < 0) geoAddNoStart(m, anchor);
   if (m->listn == 0) {
     hbMsg(o, "I don't know of any within %dkm of %s.", (int)radius, geoName(anchor));
     return o->n;
@@ -340,16 +376,35 @@ static int geoNear(HbOut* o, GeoMem* m, int anchor, unsigned want, const char* p
   m->from = tallest ? -1 : anchor;
   char head[120];
   snprintf(head, sizeof(head), "%s %s %s: ", tallest ? "Tallest" : geoWord(want), tallest ? "near" : "near", geoName(anchor));
-  if (hbHas(pd, "closest;nearest")) m->listn = 1;
+  if (closest && located > 0) {
+    m->listn = 1;
+    const char* what = want == GM(K_FALLS) ? (unnamed ? "unnamed waterfall" : "named waterfall") : want == GM(K_PEAK) ? "peak"
+                       : want == GM(K_CAVE) ? "cave" : want == GM(K_LOOKOUT) ? "lookout" : want == GM_TRAIL ? "walk" : NULL;
+    if (what && !tallest) {
+      int r = m->list[0];
+      char d[12];
+      geoFmtKm(geoKm(anchor, r), d, sizeof(d));
+      if (unnamed) {
+        float la, lo;
+        geoPos(r, &la, &lo);
+        hbMsg(o, "The closest %s is %s away: %.5f, %.5f", what, d, la, lo);
+      } else hbMsg(o, "The closest %s is %s, %s away.", what, geoName(r), d);
+      m->shown = 1;
+      if (want & (GM(K_CAVE) | GM(K_LOOKOUT))) hbMsg(o, "Check access and park alerts before you go.");
+      geoNote(m, r, now);
+      return o->n;
+    }
+  }
   if (hbHas(pd, "suggest;recommend")) {
     m->list[0] = m->list[now % (m->listn < 8 ? m->listn : 8)];
     m->listn = 1;
     snprintf(head, sizeof(head), "Try this near %s: ", geoName(anchor));
   }
   geoSayList(o, m, head);
-  if (want & GM_TRAIL) hbMsg(o, "Only trails with a confirmed start are counted.");
+  if (want & GM_TRAIL) hbMsg(o, m->listn > located ? "Distances are only known for walks with a confirmed start."
+                                                  : "Only trails with a confirmed start are counted.");
   else if (want & (GM(K_CAVE) | GM(K_LOOKOUT))) hbMsg(o, "Check access and park alerts before you go.");
-  if (m->listn) geoNote(m, m->list[0], now);
+  if (m->listn && m->list[0] < GEO_NOSTART) geoNote(m, m->list[0], now);
   return o->n;
 }
 
@@ -471,6 +526,44 @@ static bool geoSaidSide(const char* text) {
   return strstr(t, "east") || strstr(t, "west");
 }
 
+// the words from 'from' up to 'to', without leading "the"
+static void geoPhrase(const char* from, const char* to, char* out, int osz) {
+  if (strncmp(from, "the ", 4) == 0) from += 4;
+  int l = (int)(to - from);
+  while (l > 0 && from[l - 1] == ' ') l--;
+  snprintf(out, osz, "%.*s", l > 0 ? l : 0, from);
+}
+static int geoTrailNamed(const char* pd);
+static bool geoPronoun(const char* s) {
+  static const char* const P[] = {"it", "here", "there", "me", "that", "this", "my place", "where i am",
+                                "start", "end", "finish", "top", "bottom", "car", "carpark", "car park", "trailhead"};
+  for (unsigned i = 0; i < sizeof(P) / sizeof(P[0]); i++) if (strcmp(s, P[i]) == 0) return true;
+  return false;
+}
+static int geoExact(const char* s) {   // a known name in this phrase, or -1
+  char pd[80];
+  snprintf(pd, sizeof(pd), " %s ", s);
+  static GeoHit h;
+  return geoFind(pd, 0, &h) ? h.ref : -1;
+}
+static int geoLonger(const char* s) {   // "noosa" -> the town "Noosa Heads", or -1
+  int l = (int)strlen(s);
+  if (l < 4) return -1;
+  for (int i = 0; i < GEO_N; i++)
+    if ((GM_TOWN & GM(GEO_PTS[i].kind)) && strncmp(GEO_PTS[i].key, s, l) == 0 && GEO_PTS[i].key[l] == ' ') return i;
+  return -1;
+}
+// asks "Do you mean Noosa Heads?" and holds the question, with the full name put in, for !yes
+static bool geoAskMean(HbOut* o, GeoMem* m, const char* pd, const char* s, uint32_t now) {
+  int r = geoLonger(s);
+  const char* at = strstr(pd, s);
+  if (r < 0 || !at) return false;
+  snprintf(m->pend, sizeof(m->pend), "%.*s%s%s", (int)(at - pd), pd, GEO_PTS[r].key, at + strlen(s));
+  m->pend_at = now;
+  hbMsg(o, "Do you mean %s? Send !yes or !no.", GEO_PTS[r].name);
+  return true;
+}
+
 // returns messages written, 0 = not a location question
 static int geoAnswer(const char* text, const char* name, uint32_t now, HbOut* o) {
   static char pd[260];
@@ -480,6 +573,38 @@ static int geoAnswer(const char* text, const char* name, uint32_t now, HbOut* o)
   if (!m) return 0;
   int words = hbWordCount(pd);
   if (words == 0) return 0;
+
+  // "not Noosa, I meant Nerang": ask the last question again with the right name
+  {
+    const char* meant = strstr(pd, " meant ");
+    if (strncmp(pd, " not ", 5) == 0 && meant) {
+      const char* e = strstr(pd + 4, " i meant ");
+      if (!e) e = meant;
+      char bad[48], good[48];
+      geoPhrase(pd + 5, e, bad, sizeof(bad));
+      geoPhrase(meant + 7, pd + strlen(pd), good, sizeof(good));
+      const char* at = bad[0] ? strstr(m->lastq, bad) : NULL;
+      if (at && good[0]) {
+        static char fixed[260];
+        snprintf(fixed, sizeof(fixed), "%.*s%s%s", (int)(at - m->lastq), m->lastq, good, at + strlen(bad));
+        int r = geoAnswer(fixed, name, now, o);
+        if (r > 0) return r;
+      }
+      hbMsg(o, "Sorry about that. What would you like to know about %s?", good);
+      return o->n;
+    }
+    if (words >= 3) snprintf(m->lastq, sizeof(m->lastq), "%s", pd);
+  }
+  // "walks at Tamborine" means the mountain, not the old locality below it
+  if (hbHas(pd, "walk;walks;trail;trails;hike;hikes")) {
+    static const char* const PRE[] = {" at tamborine ", " near tamborine ", " around tamborine ", " on tamborine "};
+    for (int i = 0; i < 4; i++) {
+      char* f = strstr(pd, PRE[i]);
+      if (!f || strncmp(f + strlen(PRE[i]), "mountain", 8) == 0) continue;
+      char* tam = strstr(f, "tamborine");
+      if (strlen(pd) + 7 < sizeof(pd)) { memmove(tam + 6, tam, strlen(tam) + 1); memcpy(tam, "mount ", 6); }
+    }
+  }
 
   // ---- chat fixes ----
   if (hbHas(pd, "did you see my message;did you get my message;did you see my last message;did you get my last message")) {
@@ -530,7 +655,10 @@ static int geoAnswer(const char* text, const char* name, uint32_t now, HbOut* o)
   }
   if (listed && words <= 6 && hbHas(pd, "first one;second one;third one;the first;the second;the third")) {
     int k = hbHas(pd, "first") ? 0 : hbHas(pd, "second") ? 1 : 2;
-    if (k < m->listn) { geoNote(m, m->list[k], now); geoSayWhere(o, m->list[k]); return o->n; }
+    if (k < m->listn) {
+      if (m->list[k] >= GEO_NOSTART) { hbMsg(o, "I don't have a confirmed start for %s.", geoName(m->list[k])); return o->n; }
+      geoNote(m, m->list[k], now); geoSayWhere(o, m->list[k]); return o->n;
+    }
   }
 
   // ---- "what's near -28.28, 152.69" ----
@@ -596,6 +724,89 @@ static int geoAnswer(const char* text, const char* name, uint32_t now, HbOut* o)
     memset(rest + a.at, '_', a.len);
     return geoFind(rest, prefer, &c, b.at, b.len);
   }();
+
+  // "from X to Y" / "between X and Y": both must be known, never filled in from memory
+  if (q_dist || q_dir) {
+    const char* f = strstr(pd, " from ");
+    const char* sep = " to ";
+    int skip = 6;
+    if (!f) { f = strstr(pd, " between "); sep = " and "; skip = 9; }
+    const char* t = f ? strstr(f + skip, sep) : NULL;
+    if (t) {
+      char p1[48], p2[48];
+      geoPhrase(f + skip, t, p1, sizeof(p1));
+      geoPhrase(t + strlen(sep), pd + strlen(pd), p2, sizeof(p2));
+      if (p1[0] && p2[0] && !geoPronoun(p1) && !geoPronoun(p2)) {
+        int r1 = geoExact(p1), r2 = geoExact(p2);
+        // only when one side is clearly a place: other wording is left to the rest of the bot
+        bool places = r1 >= 0 || r2 >= 0 || geoLonger(p1) >= 0 || geoLonger(p2) >= 0;
+        char t1[52], t2[52];
+        snprintf(t1, sizeof(t1), " %s ", p1);
+        snprintf(t2, sizeof(t2), " %s ", p2);
+        bool walk = (r1 < 0 && geoTrailNamed(t1) >= 0) || (r2 < 0 && geoTrailNamed(t2) >= 0);
+        if ((r1 < 0 || r2 < 0) && places && !walk) {
+          const char* bad = r1 < 0 ? p1 : p2;
+          if (!geoAskMean(o, m, pd, bad, now)) {
+            char cap[48];
+            snprintf(cap, sizeof(cap), "%s", bad);
+            for (int i = 0; cap[i]; i++) if (i == 0 || cap[i - 1] == ' ') cap[i] = (char)toupper((unsigned char)cap[i]);
+            hbMsg(o, "%s isn't in my map, so I can't work out that distance.", cap);
+          }
+          return o->n;
+        }
+        if (r1 >= 0 && r2 >= 0) {
+        geoNote(m, r2, now);
+        m->from = r1;
+        m->op = (uint8_t)op;
+        geoSayDist(o, r2, r1, q_dir);
+        return o->n;
+        }
+      }
+    }
+  }
+
+  // "where is Noosa?": a name the map doesn't have is said so, never answered with a list of walks
+  if (op == GO_WHERE && !ha && geoTrailNamed(pd) < 0) {
+    const char* w = strstr(pd, " where is ");
+    int skip = 10;
+    if (!w) { w = strstr(pd, " wheres "); skip = 8; }
+    if (w) {
+      char p1[48];
+      geoPhrase(w + skip, pd + strlen(pd), p1, sizeof(p1));
+      if (geoAskMean(o, m, pd, p1, now)) return o->n;
+      for (unsigned i = 0; i < sizeof(TRAIL_TOWNS) / sizeof(TRAIL_TOWNS[0]); i++) {
+        char key[64];
+        geoNorm(TRAIL_TOWNS[i].name, key, sizeof(key));
+        char pp[52];
+        snprintf(pp, sizeof(pp), " %s ", p1);
+        if (strcmp(pp, key) == 0) { hbMsg(o, "I don't have a map location for %s.", TRAIL_TOWNS[i].name); return o->n; }
+      }
+    }
+  }
+
+  // "how far is Noosa?": offer the full name
+  if (q_dist && !ha && strncmp(pd, " how far is ", 12) == 0) {
+    char p1[48];
+    geoPhrase(pd + 12, pd + strlen(pd), p1, sizeof(p1));
+    if (geoAskMean(o, m, pd, p1, now)) return o->n;
+  }
+
+  // "which is closer to North Tamborine?" re-sorts the list just given
+  if (listed && m->listn > 1 && ha && !hb && hbHas(pd, "which") && hbHas(pd, "closer;closest;nearest")) {
+    static float score[GEO_LIST];
+    int16_t old[GEO_LIST];
+    int n = m->listn;
+    memcpy(old, m->list, sizeof(old));
+    m->listn = 0;
+    for (int i = 0; i < n; i++) geoAdd(m, score, old[i], old[i] >= GEO_NOSTART ? 1e9f : geoKm(a.ref, old[i]));
+    m->shown = 0;
+    m->from = a.ref;
+    m->list_at = now;
+    char head[80];
+    snprintf(head, sizeof(head), "Closest to %s: ", geoName(a.ref));
+    geoSayList(o, m, head);
+    return o->n;
+  }
 
   // what kind of thing is asked for: the words of the names themselves don't count ("Mount Barney West Peak" is not "peaks")
   static char bare[260];
@@ -792,6 +1003,7 @@ static int geoAnswer(const char* text, const char* name, uint32_t now, HbOut* o)
       hbMsg(o, "%s. Say the first one, the second one...", s);
       return o->n;
     }
+    int was = (now - m->last_at < GEO_SAME_S) ? m->last : -1;
     geoNote(m, ref, now);
     m->op = (uint8_t)op;
     switch (op) {
@@ -814,7 +1026,14 @@ static int geoAnswer(const char* text, const char* name, uint32_t now, HbOut* o)
         int from = me_ok ? m->me : m->from;
         if (from < 0 || from == ref) {   // "how far is Barney": from where?
           if (ref >= GEO_TRAILREF || geoTrailNamed(pd) >= 0) return 0;
-          hbMsg(o, "From where? Send !I'm at <place>, or name both places.");
+          if (was >= 0 && was != ref && was < GEO_TRAILREF) {
+            char k1[64], k2[64];
+            geoNorm(geoName(was), k1, sizeof(k1));
+            geoNorm(geoName(ref), k2, sizeof(k2));
+            snprintf(m->pend, sizeof(m->pend), "how far from%sto%s", k1, k2);
+            m->pend_at = now;
+            hbMsg(o, "From %s? Send !yes or !no.", geoName(was));
+          } else hbMsg(o, "From where? Send !I'm at <place>, or name both places.");
         } else geoSayDist(o, ref, from, op == GO_DIR);
         break;
       }
@@ -830,6 +1049,12 @@ static int geoAnswer(const char* text, const char* name, uint32_t now, HbOut* o)
   else if (!ha && words >= 4 && !it && m->last >= 0 && now - m->last_at < GEO_SAME_S) m->last_at = now - GEO_SAME_S;
   else if (ha && a.len >= 6 && (geoKind(a.ref) == K_PEAK || geoKind(a.ref) == K_FALLS)) geoNote(m, a.ref, now);
 
+  if (ha && t < 0 && a.ref < GEO_TRAILREF && a.len >= 10 && words <= hbWordCount(GEO_PTS[a.ref].key) + 1 &&
+      (geoKind(a.ref) == K_LOOKOUT || geoKind(a.ref) == K_CAVE) && !hbHas(pd, "at;love;loved;nice;great")) {
+    geoNote(m, a.ref, now);
+    geoSayWhere(o, a.ref);
+    return o->n;
+  }
   if (hbHas(pd, "tips;any tips;advice") && ha) {
     hbMsg(o, "Take water, check the weather and park closures, and tell someone your plan. Send !trails near %s for the list.", geoName(a.ref));
     return o->n;

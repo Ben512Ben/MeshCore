@@ -4619,6 +4619,94 @@ static HB_NOINLINE int hbDirect(const HikeCtx* c, CtxPerson* p, const char* text
   return 0;
 }
 
+// Questions the bot can't answer: say so plainly, never a walk list or small talk
+static int geoTrailNamed(const char* pd);
+static void geoNorm(const char* in, char* out, int osz);
+struct HbGuardMem { uint16_t id; uint32_t at; uint8_t what; };   // waiting for a walk name: 1 distance, 2 time
+static HbGuardMem g_guard[8];
+
+static void hbPartWay(HbOut* o, int t, int what) {
+  char info[40];
+  snprintf(info, sizeof(info), "%.*s", (int)strcspn(TRAILS[t].info, ","), TRAILS[t].info);
+  hbMsg(o, "%s: %s. I don't have the %s from the start to the top.", TRAILS[t].name, info, what == 2 ? "time" : "distance");
+}
+
+static int hbGuard(const HikeCtx* c, const char* text, const char* name, const char* padded, uint32_t now, HbOut* o) {
+  static char pd[260];
+  geoNorm(text, pd, sizeof(pd));
+  uint16_t id = chatHash(name, (int)strlen(name));
+
+  // lost, however it is put
+  if (hbHas(padded, "dont know where i am;do not know where i am;dont know where we are;do not know where we are;no idea where i am;"
+                    "no idea where we are;not sure where i am;not sure where we are")) {
+    hbMsg(o, "Lost? Stop, stay put, stay warm. Call 000 if you can. Mesh may not reach help.");
+    return o->n;
+  }
+  if (hbInjury(padded)) return 0;
+
+  HbGuardMem* g = NULL;
+  for (int i = 0; i < 8; i++) if (g_guard[i].what && g_guard[i].id == id) g = &g_guard[i];
+  if (g) {
+    int t = geoTrailNamed(pd);
+    int what = g->what;
+    g->what = 0;
+    if (t >= 0 && now - g->at < 600 && hbWordCount(pd) <= 7) {
+      HikePerson* seen = hikePersonFor(id, c->now_utc);
+      if (seen) seen->last_trail = (int16_t)t;
+      hbPartWay(o, t, what);
+      return o->n;
+    }
+  }
+  if (hbSafetyWins(padded, false)) return 0;
+
+  bool ask = strchr(text, '?') != NULL;
+  static const char* const STARTS[] = {"can ", "is ", "are ", "will ", "what ", "whats ", "do ", "does ", "where ", "how ", "any "};
+  for (int i = 0; i < 11; i++) if (strncmp(pd + 1, STARTS[i], strlen(STARTS[i])) == 0) ask = true;
+
+  if (hbHas(padded, "hospital;hospitals;doctor;doctors;medical centre;pharmacy;chemist;ambulance station")) {
+    if (!ask && !hbHas(padded, "closest;nearest")) return 0;
+    hbMsg(o, "I don't know where the nearest medical help is. In an emergency call 000 (112 from a mobile).");
+    return o->n;
+  }
+  if (!ask) return 0;
+
+  int t = geoTrailNamed(pd);
+  if ((hbHas(pd, "how far;how long;distance") && hbHas(pd, "to the top;to the summit;from the start;halfway;half way")) &&
+      !hbHas(pd, "you;sunset;dark")) {
+    int what = hbHas(pd, "how long") ? 2 : 1;
+    HikePerson* P = hikePersonFor(id, c->now_utc);
+    if (t < 0 && P && P->last_trail >= 0) t = P->last_trail;
+    if (t >= 0) { hbPartWay(o, t, what); return o->n; }
+    static uint8_t next = 0;
+    HbGuardMem* w = &g_guard[next++ % 8];
+    w->id = id; w->at = now; w->what = (uint8_t)what;
+    hbMsg(o, "Which walk do you mean?");
+    return o->n;
+  }
+
+  const char* say = NULL;
+  bool there = t >= 0 || hbHas(pd, "at;on;there;along");
+  if (hbHas(pd, "swim;swimming") && hbHas(pd, "safe;ok;okay;can i")) say = "I can't check water conditions. Check park alerts, and never swim in a flooded creek.";
+  else if (hbHas(pd, "open;closed;closure;closures") && !hbHas(pd, "openstreetmap;open street map;open fire"))
+    say = "I can't check if it's open. Check park alerts before you go.";
+  else if (hbHas(pd, "toilet;toilets") && there) say = "I don't know if there are toilets there.";
+  else if (hbHas(pd, "drinking water;drinking tap;water tap;water taps;refill water;fill water") ||
+           (hbHas(pd, "water") && hbHas(pd, "nearest water;closest water;where is water;water on;water at;water there")))
+    say = there ? "I don't know if there's drinking water there." : "I don't know where there's drinking water.";
+  else if (hbHas(pd, "dog;dogs") && hbHas(pd, "take;bring;allowed;can i;my")) say = "I don't know the dog rules there. Check with the park.";
+  else if (hbHas(pd, "camp;camping;campsite;campsites;campground")) say = "I don't know about camping there. Check with the park.";
+  else if (hbHas(pd, "reception;phone signal;mobile signal;phone coverage;mobile coverage")) say = "I don't know what phone reception is like there.";
+  else if (hbHas(pd, "weather;forecast;will it rain;is it going to rain;is it raining")) say = "I don't know the weather. Check a forecast before you go.";
+  else if (hbHas(pd, "thongs;sandals;crocs;barefoot")) say = "I don't know if that footwear is OK for that walk.";
+  else if (hbHas(pd, "without steps;no steps;without stairs;no stairs;wheelchair;pram;prams;stroller"))
+    say = "I don't have information on steps or access, so I can't say which walks suit.";
+  else if (hbHas(pd, "by road;by car;drive time;driving time;driving distance;to drive"))
+    say = "I don't know road distances or drive times.";
+  if (!say) return 0;
+  hbMsg(o, "%s", say);
+  return o->n;
+}
+
 // what the bot has just said, so the reply to it is understood
 static void hbNoteAsked(const HikeCtx* c, CtxPerson* p, char out[][BOT_MSG_MAX + 1], int n, uint32_t now) {
   p->asked_q = HBQ_NONE;
@@ -4686,7 +4774,8 @@ static HB_NOINLINE int hikebotReplyNoted(const HikeCtx* c, const char* text, cha
     if (o.budget > BOT_TEXT_MAX) o.budget = BOT_TEXT_MAX;
     c->wiki_q[0] = 0;
     c->wiki_more = false;
-    n = geoReply(text, who, now, &o);   // where things are (GeoBot.h)
+    n = hbGuard(c, text, who, padded, now, &o);
+    if (n <= 0) n = geoReply(text, who, now, &o);   // where things are (GeoBot.h)
     if (n <= 0) n = hbDirect(c, me, text, norm, padded, now, &o);
     if (n > 0) {
       g_hb_plain = true;
@@ -4697,6 +4786,17 @@ static HB_NOINLINE int hikebotReplyNoted(const HikeCtx* c, const char* text, cha
     }
   }
   if (n <= 0) n = hikebotReplyInner(c, text, out);
+  if (n > 0 && me && g_chat_tick != t0) {
+    static char low[CHAT_WORK_MAX + 4];
+    chatNorm(text, low + 1, sizeof(low) - 2);
+    low[0] = ' ';
+    strcat(low, " ");
+    if (hbHas(low, "how far;how long") && !hbHas(low, "you;your")) {
+      snprintf(out[0], BOT_MSG_MAX + 1, "Sorry, I don't know that one.");
+      n = 1;
+      g_hb_plain = true;
+    }
+  }
   if (me) hbNoteAsked(c, me, out, n, now);
   if (n > 0 && !c->test_only && !c->calc_only && g_chat_tick == t0) {
     char name[CHAT_NAME_MAX + 8];
@@ -4742,10 +4842,50 @@ static void hbFixHours(const char* in, char* out, int osz) {
   out[n] = 0;
 }
 
+// one wrong, missing, extra or swapped letter
+static bool hbOneOff(const char* a, const char* b) {
+  int la = (int)strlen(a), lb = (int)strlen(b), i = 0;
+  while (a[i] && a[i] == b[i]) i++;
+  if (la == lb) return a[i] && (!strcmp(a + i + 1, b + i + 1) || (a[i + 1] && a[i] == b[i + 1] && a[i + 1] == b[i] && !strcmp(a + i + 2, b + i + 2)));
+  if (la == lb + 1) return !strcmp(a + i + 1, b + i);
+  if (lb == la + 1) return !strcmp(a + i, b + i + 1);
+  return false;
+}
+
+// corrects misspelt feature words only, never place names
+static void hbFixTypos(const char* in, char* out, int osz) {
+  static const char* const LONG[] = {"lookout", "lookouts", "waterfall", "waterfalls", "mountain", "mountains"};
+  static const char* const REAL[] = {"fountain", "fountains"};   // real words one letter away
+  static const char* const SHORT[][2] = {   // short words are listed: "have" and "care" are one letter from "cave"
+    {"hieght", "height"}, {"heigth", "height"}, {"hight", "height"}, {"heigt", "height"}, {"heght", "height"},
+    {"caver", "caves"}, {"cavs", "caves"}, {"cvaes", "caves"}, {"caevs", "caves"}, {"paeks", "peaks"}, {"peeks", "peaks"}};
+  int n = 0;
+  for (const char* p = in; *p && n < osz - 1;) {
+    if (!isalpha((unsigned char)*p)) { out[n++] = *p++; continue; }
+    char w[24];
+    int len = 0;
+    while (isalpha((unsigned char)p[len])) { if (len < 23) w[len] = (char)tolower((unsigned char)p[len]); len++; }
+    w[len < 23 ? len : 23] = 0;
+    const char* fix = NULL;
+    if (len < 23) {
+      for (unsigned i = 0; i < sizeof(SHORT) / sizeof(SHORT[0]); i++) if (!strcmp(w, SHORT[i][0])) fix = SHORT[i][1];
+      bool known = !strcmp(w, REAL[0]) || !strcmp(w, REAL[1]);
+      for (int i = 0; i < 6; i++) if (!strcmp(w, LONG[i])) known = true;
+      for (int i = 0; i < 6 && !known && !fix; i++) if (hbOneOff(w, LONG[i])) fix = LONG[i];
+    }
+    int got = fix ? snprintf(out + n, osz - n, "%s", fix) : snprintf(out + n, osz - n, "%.*s", len, p);
+    n = got < osz - n ? n + got : osz - 1;
+    p += len;
+  }
+  out[n] = 0;
+}
+
 static HB_NOINLINE int hikebotReply(const HikeCtx* c, const char* text, char out[][BOT_MSG_MAX + 1]) {
   static char fixed[CHAT_WORK_MAX];
   hbFixHours(text, fixed, sizeof(fixed));
-  text = fixed;
+  static char spelt[CHAT_WORK_MAX];
+  hbFixTypos(fixed, spelt, sizeof(spelt));
+  text = spelt;
   g_lc_greeting = false;
   if (c->test_only || c->calc_only || !c->self.have) return hikebotReplyNoted(c, text, out);
 
