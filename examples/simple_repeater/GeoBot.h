@@ -345,6 +345,8 @@ static int geoNear(HbOut* o, GeoMem* m, int anchor, unsigned want, const char* p
   for (int i = 0; i < 4; i++) if (strstr(pd, DW[i])) dir = i * 2;
   float radius = within > 0 ? (float)within : tallest ? 20.0f : 40.0f;
   bool closest = hbHas(pd, "closest;nearest"), unnamed = want == GM(K_FALLS) && hbHas(pd, "unnamed;un named");
+  bool named = !unnamed && hbHas(pd, "named");
+  bool any = closest && !named && !unnamed;   // "closest" means closest, with or without a name
   bool walks = want == GM_TRAIL && within <= 0 && !closest && !tallest;
   if (unnamed) radius = 500.0f;
   if (walks) radius = 10.0f;   // widened below only if there are fewer than 3
@@ -352,7 +354,7 @@ again:
   m->listn = 0;
   for (int i = 0; i < GEO_N + GEO_NS; i++) {
     int r = i < GEO_N ? i : GEO_TRAILREF + i - GEO_N;
-    if (geoKind(r) == K_FALLS && (want & GM(K_FALLS)) && geoUnnamed(r) != unnamed) continue;
+    if (geoKind(r) == K_FALLS && (want & GM(K_FALLS)) && (unnamed ? !geoUnnamed(r) : geoUnnamed(r) && !any)) continue;
     if (r == anchor || !(want & GM(geoKind(r)))) continue;
     float d = geoKm(anchor, r);
     if (d > radius) continue;
@@ -378,17 +380,16 @@ again:
   snprintf(head, sizeof(head), "%s %s %s: ", tallest ? "Tallest" : geoWord(want), tallest ? "near" : "near", geoName(anchor));
   if (closest && located > 0) {
     m->listn = 1;
-    const char* what = want == GM(K_FALLS) ? (unnamed ? "unnamed waterfall" : "named waterfall") : want == GM(K_PEAK) ? "peak"
+    const char* what = want == GM(K_FALLS) ? (unnamed ? "unnamed waterfall" : named ? "named waterfall" : "waterfall") : want == GM(K_PEAK) ? "peak"
                        : want == GM(K_CAVE) ? "cave" : want == GM(K_LOOKOUT) ? "lookout" : want == GM_TRAIL ? "walk" : NULL;
     if (what && !tallest) {
       int r = m->list[0];
       char d[12];
       geoFmtKm(geoKm(anchor, r), d, sizeof(d));
-      if (unnamed) {
-        float la, lo;
-        geoPos(r, &la, &lo);
-        hbMsg(o, "The closest %s is %s away: %.5f, %.5f", what, d, la, lo);
-      } else hbMsg(o, "The closest %s is %s, %s away.", what, geoName(r), d);
+      double la = (r >= GEO_TRAILREF ? GEO_STARTS[r - GEO_TRAILREF].lat : GEO_PTS[r].lat) * 1e-5;
+      double lo = (r >= GEO_TRAILREF ? GEO_STARTS[r - GEO_TRAILREF].lon : GEO_PTS[r].lon) * 1e-5;
+      if (geoUnnamed(r)) hbMsg(o, "The closest %s is %s away: %.5f, %.5f", what, d, la, lo);
+      else hbMsg(o, "The closest %s is %s, %s away. %.5f, %.5f", what, geoName(r), d, la, lo);
       m->shown = 1;
       if (want & (GM(K_CAVE) | GM(K_LOOKOUT))) hbMsg(o, "Check access and park alerts before you go.");
       geoNote(m, r, now);
