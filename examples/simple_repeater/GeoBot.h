@@ -607,6 +607,25 @@ static int geoAnswer(const char* text, const char* name, uint32_t now, HbOut* o)
     }
   }
 
+  // just the name of a waterfall, lookout, cave or peak: say where it is (a walk, town or region of that name comes first)
+  {
+    char q[TRAILBOT_QUERY_MAX + 8];
+    trailbotNorm(text, q, sizeof(q));
+    const char* n = strncmp(q, "the ", 4) == 0 ? q + 4 : q;
+    bool place = false;
+    for (int i = 0; i < GEO_N && !place; i++) {
+      int k = GEO_PTS[i].kind;
+      place = (k == K_FALLS || k == K_LOOKOUT || k == K_CAVE || k == K_PEAK) && strcmp(GEO_PTS[i].key, n) == 0 && !geoUnnamed(i);
+    }
+    if (place && trailbotFindTrail(n) < 0) {
+      for (unsigned i = 0; i < sizeof(TRAIL_TOWNS) / sizeof(TRAIL_TOWNS[0]) && place; i++)
+        if (trailbotMatches(TRAIL_TOWNS[i].name, TRAIL_TOWNS[i].aliases, n)) place = false;
+      for (unsigned i = 0; i < sizeof(TRAIL_REGIONS) / sizeof(TRAIL_REGIONS[0]) && place; i++)
+        if (trailbotMatches(TRAIL_REGIONS[i].name, TRAIL_REGIONS[i].aliases, n)) place = false;
+      if (place) snprintf(pd, sizeof(pd), " where is %s ", n);
+    }
+  }
+
   // ---- chat fixes ----
   if (hbHas(pd, "did you see my message;did you get my message;did you see my last message;did you get my last message")) {
     hbMsg(o, "No, sorry, can you please send it again?");
